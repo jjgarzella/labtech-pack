@@ -241,9 +241,13 @@ class Queue:
                     formula = metadata.get("gc.formula_name") or str(metadata.get("gc.step_id", "")).partition(".")[0]
                 else:
                     formula = None
+                blocking = dep.get("dependency_type", dep.get("type", "blocks")) == "blocks"
                 if dep.get("issue_type") in ("bug", "feature") or formula == "mol-polecat-implement":
-                    raise ValueError(f"{CODE_NOT_LANDED}: scope bead {ref['id']} depends on open code work {dep_id}")
-                if dep.get("dependency_type", dep.get("type", "blocks")) == "blocks":
+                    if blocking:
+                        raise ValueError(f"{CODE_NOT_LANDED}: scope bead {ref['id']} depends on open code work {dep_id}")
+                    print(f"Scope bead {ref['id']} links to open code work {dep_id}. Review the scope bead.",
+                          file=sys.stderr)
+                elif blocking:
                     print(f"Scope bead {ref['id']} has open dependency {dep_id}. Check whether it requires code.",
                           file=sys.stderr)
 
@@ -490,6 +494,29 @@ def validate_spec(spec):
             raise ValueError("identity/secret values cannot be stored in spec.env; use a rig credential seam")
 
 
+def git_transport_env(git):
+    # Resolve includes in the source checkout, where gitdir and branch conditions apply.
+    env = os.environ.copy()
+    env.pop("GIT_CONFIG", None)
+    config = subprocess.check_output([*git, "config", "--includes", "--null", "--list"],
+                                     env=env, stderr=subprocess.PIPE, timeout=SUBPROCESS_PROBE_TIMEOUT)
+    settings = []
+    for entry in os.fsdecode(config).split("\0"):
+        key, separator, value = entry.partition("\n")
+        if (key in ("core.askpass", "core.gitproxy", "core.sshcommand", "transfer.credentialsinurl",
+                    "transfer.fsckobjects", "transfer.unpacklimit")
+                or key.startswith(("credential.", "fetch.", "http.", "protocol.", "remote.", "safe.", "ssh.", "url."))):
+            settings.append((key, value if separator else "true"))
+
+    # Replay the settings in order, including multi-valued headers and helpers.
+    env.pop("GIT_CONFIG_PARAMETERS", None)
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_COUNT=str(len(settings)))
+    for index, (key, value) in enumerate(settings):
+        env[f"GIT_CONFIG_KEY_{index}"] = key
+        env[f"GIT_CONFIG_VALUE_{index}"] = value
+    return env
+
+
 def require_landed_revision(source):
     revision = source["revision"]
     if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
@@ -509,7 +536,7 @@ def require_landed_revision(source):
         refspecs = ["refs/tags/*:refs/tags/*"]
         if any(line.startswith("ref: refs/heads/") and line.endswith("\tHEAD") for line in default.splitlines()):
             refspecs.append("HEAD:refs/heads/default")
-        url = capture([*git, "remote", "get-url", "--", remote])
+        transport_env = git_transport_env(git)
         object_format = capture([*git, "rev-parse", "--show-object-format"])
         with tempfile.TemporaryDirectory(prefix="labtech-intake-") as directory:
             capture(["git", "init", "--bare", "--quiet", "--object-format=" + object_format, directory])
@@ -518,8 +545,8 @@ def require_landed_revision(source):
             if capture([*git, "rev-parse", "--is-shallow-repository"]) == "false":
                 objects = capture([*git, "rev-parse", "--git-path", "objects"])
                 (Path(directory) / "objects/info/alternates").write_text(str(Path(path, objects).resolve()) + "\n")
-            capture([*scratch, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--", url, *refspecs],
-                    cwd=path)
+            capture([*scratch, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--refmap=",
+                     "--no-prune", "--no-prune-tags", "--", remote, *refspecs], cwd=path, env=transport_env)
             containing_refs = subprocess.check_output(
                 [*scratch, "for-each-ref", "--contains=" + revision, "--format=%(refname)",
                  "refs/heads/default", "refs/tags"],

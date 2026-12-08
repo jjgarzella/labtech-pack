@@ -3,6 +3,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import sys
@@ -142,6 +143,33 @@ sys.exit(int(sys.argv[2]))
         with self.assertRaises(subprocess.CalledProcessError):
             self.git('cat-file', '-e', tip)
 
+    def test_intake_uses_checkout_ssh_command_and_named_remote(self):
+        ssh = self.base / 'configured ssh'
+        ssh.write_text(
+            '#!/bin/sh\n'
+            '[ "$1" = "--labtech-test" ] && [ "$2" = "labtech-test.invalid" ] || exit 1\n'
+            'case "$3" in\n'
+            f'  "labtech-upload-pack "*) exec git upload-pack {shlex.quote(str(self.remote))} ;;\n'
+            '  *) exit 1 ;;\n'
+            'esac\n'
+        )
+        ssh.chmod(0o755)
+        transport_config = self.base / 'transport.gitconfig'
+        self.git('config', '--file', str(transport_config), 'core.sshCommand',
+                 f'{shlex.quote(str(ssh))} --labtech-test')
+        branch = self.git('branch', '--show-current')
+        self.git('config', f'includeIf.onbranch:{branch}.path', str(transport_config))
+        self.git('config', 'ssh.variant', 'simple')
+        self.git('config', 'remote.origin.uploadpack', 'labtech-upload-pack')
+        self.git('remote', 'set-url', 'origin', 'labtech-test.invalid:repo')
+
+        with patch.dict(os.environ, {'GIT_SSH': str(ssh)}):
+            os.environ.pop('GIT_SSH_COMMAND', None)
+            os.environ.pop('GIT_SSH_VARIANT', None)
+            self.assertIn(self.revision, self.git('ls-remote', 'origin', 'HEAD'))
+            self.queue()
+        self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
+
     def test_intake_rejects_remote_feature_branch_and_local_only_tag(self):
         revision = self.commit_source('feature branch')
         self.git('push', '-q', 'origin', 'HEAD:refs/heads/draft')
@@ -193,6 +221,20 @@ sys.exit(int(sys.argv[2]))
         with self.assertRaisesRegex(ValueError, 'code not landed; return to requester.*runner-change'):
             self.q.submit('request', self.spec)
         self.assertFalse(self.q.request_dir('request').exists())
+
+    def test_intake_reports_nonblocking_code_links_and_accepts_landed_revision(self):
+        self.bead('scope', dependencies=[
+            {'id': 'related-bug', 'status': 'open', 'dependency_type': 'related', 'issue_type': 'bug'},
+            {'id': 'tracked-workflow', 'status': 'in_progress', 'type': 'tracks',
+             'metadata': {'gc.formula_name': 'mol-polecat-implement'}},
+        ])
+
+        with patch('sys.stderr', new_callable=StringIO) as stderr:
+            self.queue()
+
+        self.assertIn('links to open code work related-bug', stderr.getvalue())
+        self.assertIn('links to open code work tracked-workflow', stderr.getvalue())
+        self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
 
     def test_unreadable_scope_dependencies_do_not_block_intake(self):
         candidate = dict(self.spec, scope_beads=[{'rig': 'test', 'id': 'missing-scope'}])

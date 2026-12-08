@@ -98,13 +98,13 @@ in `source.revision`. Submission and approval check whether the commit is
 reachable from the source remote's default branch or a published tag. The
 checkout's `origin` is used when configured, otherwise its sole remote is used.
 
-An unverifiable or unlanded revision, or an open code dependency identified on
-a scope bead, returns `code not landed; return to requester`. George tells the
+An unverifiable or unlanded revision, or an open blocking code dependency on a
+scope bead, returns `code not landed; return to requester`. George tells the
 requester which revision or prerequisite needs attention and continues serving
-runnable requests. If landing the code changes the pinned revision, submit
-a new request with the updated spec. Other open blocking dependencies and
-unreadable dependency data are reported for scope review. Existing dependency
-and hold checks still apply before launch.
+runnable requests. If landing the code changes the pinned revision, submit a
+new request with the updated spec. Nonblocking links to open code work, other
+open blocking dependencies, and unreadable dependency data are reported for
+scope review. Existing dependency and hold checks still apply before launch.
 
 Other agents submit with `submit --request ID --spec /absolute/spec.json`.
 Submission seals input/executable hashes, stores the immutable spec and stable
