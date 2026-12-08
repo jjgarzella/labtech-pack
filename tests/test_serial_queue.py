@@ -28,6 +28,17 @@ class SerialQueueTest(unittest.TestCase):
         self.source = self.base / 'source'
         self.source.mkdir()
         subprocess.run(['git', 'init', '-q', str(self.source)], check=True)
+        self.script = self.source / 'experiment.py'
+        self.script.write_text('''import json,os,pathlib,sys,time
+out=pathlib.Path(os.environ['LABTECH_RESULTS_DIR'])
+assert all((out.parent/name).is_file() for name in ('record.json','provenance.json','start.json'))
+assert not any(k.startswith('GC_') for k in os.environ)
+time.sleep(float(sys.argv[1]))
+(out/'outcome.json').write_text(json.dumps({'measured_outcome': {'count': 42}}))
+print('ran',flush=True)
+sys.exit(int(sys.argv[2]))
+''')
+        self.git('add', self.script.name)
         self.revision = self.commit_source('initial')
         self.remote = self.base / 'remote.git'
         subprocess.run(['git', 'init', '-q', '--bare', '--initial-branch=trunk', str(self.remote)], check=True)
@@ -66,19 +77,10 @@ raise Exception(a)
         self.env = patch.dict(os.environ, {'GC_AGENT': 'test/george'})
         self.env.start()
         self.q = m.Queue(self.home)
-        self.script = self.base / 'experiment.py'
-        self.script.write_text('''import json,os,pathlib,sys,time
-out=pathlib.Path(os.environ['LABTECH_RESULTS_DIR'])
-assert all((out.parent/name).is_file() for name in ('record.json','provenance.json','start.json'))
-assert not any(k.startswith('GC_') for k in os.environ)
-time.sleep(float(sys.argv[1]))
-(out/'outcome.json').write_text(json.dumps({'measured_outcome': {'count': 42}}))
-print('ran',flush=True)
-sys.exit(int(sys.argv[2]))
-''')
         self.spec = {'argv': [sys.executable, str(self.script), '.1', '0'], 'cwd': str(self.source),
                      'source': {'path': str(self.source), 'revision': self.revision},
-                     'runtime': {'argv': [sys.executable, '--version'], 'expected': 'Python'},
+                     'runtime': {'argv': [sys.executable, '--version'], 'expected': 'Python',
+                                 'external_executables': [sys.executable]},
                      'parameters': {}, 'inputs': [str(self.script)], 'scope_beads': [{'rig': 'test', 'id': 'scope'}],
                      'purpose': 'bounded harmless test', 'worktree_owner': 'test/george'}
         self.bead('scope')
@@ -140,8 +142,10 @@ sys.exit(int(sys.argv[2]))
 
         with patch.object(m, 'capture', wraps=m.capture) as capture:
             self.queue()
-        fetches = [call.args[0] for call in capture.call_args_list if 'fetch' in call.args[0]]
-        self.assertEqual([argv[-1] for argv in fetches], ['refs/heads/trunk:refs/heads/default'] * 2)
+        fetches = [call for call in capture.call_args_list if 'fetch' in call.args[0]]
+        self.assertEqual([call.args[0][-1] for call in fetches], ['refs/heads/trunk:refs/heads/default'] * 2)
+        self.assertEqual(fetches[0].kwargs['cwd'], fetches[1].kwargs['cwd'])
+        self.assertEqual(sum('init' in call.args[0] for call in capture.call_args_list), 1)
         self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
         with self.assertRaises(subprocess.CalledProcessError):
             self.git('cat-file', '-e', tip)
@@ -185,9 +189,21 @@ sys.exit(int(sys.argv[2]))
         self.assertFalse(self.q.request_dir('request').exists())
 
     def test_intake_uses_trusted_transport_for_discovery_and_fetch(self):
-        self.git('config', 'protocol.file.allow', 'never')
-        with patch.dict(os.environ, {'GIT_ALLOW_PROTOCOL': 'https'}):
-            self.queue()
+        home = self.base / 'git-home'
+        home.mkdir()
+        (home / '.gitconfig').write_text('[protocol "file"]\n\tallow = never\n'
+                                         '[url "/missing/"]\n\tinsteadOf = ' + str(self.base) + '/\n')
+        with patch.dict(os.environ, {'HOME': str(home), 'GIT_ALLOW_PROTOCOL': 'https'}):
+            with patch.object(subprocess, 'check_output', wraps=subprocess.check_output) as output:
+                self.queue()
+        for command in ('ls-remote', 'fetch'):
+            calls = [call for call in output.call_args_list if command in call.args[0]]
+            self.assertEqual(len(calls), 2)
+            for call in calls:
+                env = call.kwargs['env']
+                self.assertEqual(env['GIT_ALLOW_PROTOCOL'], 'file')
+                self.assertEqual(env['GIT_CONFIG_GLOBAL'], os.devnull)
+                self.assertEqual(env['GIT_CONFIG_NOSYSTEM'], '1')
         self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
 
     def test_intake_cannot_prove_landing_from_requester_remote(self):
@@ -209,9 +225,80 @@ sys.exit(int(sys.argv[2]))
         with self.assertRaisesRegex(ValueError, 'source.rig must identify a rig in scope_beads'):
             self.q.submit('request', candidate)
         self.q.config.pop('source_repositories')
-        with self.assertRaisesRegex(ValueError, 'no trusted source repository configured for test'):
+        with self.assertRaisesRegex(ValueError, m.REPOSITORY_UNAVAILABLE + '.*no trusted source repository configured for test'):
             self.q.submit('request', self.spec)
         self.assertFalse(self.q.request_dir('request').exists())
+
+    def test_init_and_intake_select_explicit_repository_in_multi_rig_scope(self):
+        alternate = self.base / 'other.git'
+        m.capture(['git', 'init', '-q', '--bare', '--initial-branch=trunk', str(alternate)])
+        revision = self.commit_source('landed in other rig')
+        self.git('push', '-q', str(alternate), 'HEAD:refs/heads/trunk')
+        home = self.base / 'multi-rig-queue'
+        mappings = {'test': str(self.remote), 'other': str(alternate)}
+        m.capture([sys.executable, str(MODULE), '--home', str(home), 'init', '--city', str(self.base),
+                   '--rig', 'test', '--target', 'test/george', '--lab-book', 'lab', '--gc', str(self.gc),
+                   '--reviewer', 'test/george', '--source-repository', 'test=' + mappings['test'],
+                   '--source-repository', 'other=' + mappings['other']])
+        queue = m.Queue(home)
+        self.assertEqual(queue.config['source_repositories'], mappings)
+        self.bead('request')
+        self.bead('other-scope')
+        more_scope = [*self.spec['scope_beads'], {'rig': 'other', 'id': 'other-scope'}]
+        source = dict(self.spec['source'], revision=revision)
+        candidate = dict(self.spec, source=source, scope_beads=more_scope)
+        with self.assertRaisesRegex(ValueError, 'source.rig must identify a rig in scope_beads'):
+            queue.submit('request', candidate)
+        with self.assertRaisesRegex(ValueError, m.CODE_NOT_LANDED + '.*outside'):
+            queue.submit('request', dict(candidate, source=dict(source, rig='test')))
+        submitted = queue.submit('request', dict(candidate, source=dict(source, rig='other')))
+        self.assertEqual(submitted['state'], 'pending_review')
+
+    def test_unavailable_repository_is_an_operator_error_and_retry_can_succeed(self):
+        self.bead('request')
+        self.q.config['source_repositories']['test'] = str(self.base / 'missing')
+        with self.assertRaisesRegex(ValueError, m.REPOSITORY_UNAVAILABLE + '.*discover'):
+            self.q.submit('request', self.spec)
+        self.assertFalse(self.q.request_dir('request').exists())
+        self.q.config['source_repositories']['test'] = str(self.remote)
+        self.assertEqual(self.q.submit('request', self.spec)['state'], 'pending_review')
+
+    def test_intake_rejects_runner_content_outside_the_pinned_tree(self):
+        self.bead('request')
+        self.script.write_text('print("unlanded change")\n')
+        with self.assertRaisesRegex(ValueError, m.CODE_NOT_LANDED + '.*experiment.py differs'):
+            self.q.submit('request', self.spec)
+        self.assertFalse(self.q.request_dir('request').exists())
+
+    def test_intake_checks_runtime_probe_and_all_direct_command_file_operands(self):
+        self.bead('request')
+        harness = self.base / 'probe.py'
+        harness.write_text('print("Python")\n')
+        runtime = dict(self.spec['runtime'], argv=[sys.executable, str(harness)])
+        candidate = dict(self.spec, runtime=runtime)
+        with self.assertRaisesRegex(ValueError, 'list command file .*probe.py in inputs'):
+            self.q.submit('request', candidate)
+        with self.assertRaisesRegex(ValueError, 'probe.py is outside the pinned source checkout'):
+            self.q.submit('request', dict(candidate, inputs=[*self.spec['inputs'], str(harness)]))
+        landed = self.source / harness.name
+        landed.write_bytes(harness.read_bytes())
+        self.git('add', landed.name)
+        revision = self.commit_source('landed probe')
+        self.git('push', '-q', 'origin', 'HEAD:refs/heads/trunk')
+        candidate.update(runtime=dict(runtime, argv=[sys.executable, landed.name]),
+                         inputs=[*self.spec['inputs'], str(landed)],
+                         source=dict(self.spec['source'], revision=revision))
+        self.assertEqual(self.q.submit('request', candidate)['state'], 'pending_review')
+
+    def test_intake_preserves_explicit_external_data_authorization(self):
+        data = self.base / 'data.csv'
+        data.write_text('1,2,3\n')
+        candidate = dict(self.spec, inputs=[*self.spec['inputs'], str(data)],
+                         argv=[*self.spec['argv'], '--dataset=' + str(data)])
+        self.bead('request')
+        with self.assertRaisesRegex(ValueError, m.CODE_NOT_LANDED + '.*data.csv is outside'):
+            self.q.submit('request', candidate)
+        self.queue(spec=dict(candidate, external_inputs=[str(data)]))
 
     def test_approval_checks_authorization_before_intake(self):
         self.bead('request')
@@ -222,6 +309,31 @@ sys.exit(int(sys.argv[2]))
                 self.q.approve('request', {'rig': 'test', 'id': 'authorization'})
             intake.assert_not_called()
         self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'pending_review')
+
+    def test_approval_does_not_probe_intake_for_a_queued_request(self):
+        self.queue()
+        with patch.object(self.q, 'check_intake') as intake:
+            with self.assertRaisesRegex(ValueError, 'only pending_review requests may be approved'):
+                self.q.approve('request', {'rig': 'test', 'id': 'authorization'})
+            intake.assert_not_called()
+
+    def test_approval_rechecks_request_and_authorization_holds_after_intake(self):
+        self.bead('request')
+        self.q.submit('request', self.spec)
+        intake = self.q.check_intake
+        for bead_id in ('request', 'authorization'):
+            with self.subTest(bead_id=bead_id):
+                def hold_after_intake(spec):
+                    intake(spec)
+                    self.bead(bead_id, metadata={'dispatch_hold': True})
+
+                with patch.object(self.q, 'check_intake', side_effect=hold_after_intake):
+                    with self.assertRaisesRegex(ValueError, 'explicit hold on ' + bead_id):
+                        self.q.approve('request', {'rig': 'test', 'id': 'authorization'})
+                folder = self.q.request_dir('request')
+                self.assertFalse((folder / 'approval.json').exists())
+                self.assertEqual(m.read(folder / 'request.json')['state'], 'pending_review')
+                self.bead(bead_id)
 
     def test_approval_rechecks_landing_for_pending_requests(self):
         revision = self.commit_source('temporary release')
@@ -238,6 +350,33 @@ sys.exit(int(sys.argv[2]))
         folder = self.q.request_dir('request')
         self.assertFalse((folder / 'approval.json').exists())
         self.assertEqual(m.read(folder / 'request.json')['state'], 'pending_review')
+
+    def test_cached_default_branch_is_refreshed_after_a_rewrite(self):
+        revision = self.commit_source('old upstream tip')
+        self.git('push', '-q', 'origin', 'HEAD:refs/heads/trunk')
+        candidate = dict(self.spec, source=dict(self.spec['source'], revision=revision))
+        self.bead('request')
+        self.q.submit('request', candidate)
+        self.git('checkout', '-q', '--detach', self.revision)
+        self.commit_source('replacement upstream tip')
+        self.git('push', '-q', '--force', 'origin', 'HEAD:refs/heads/trunk')
+        with self.assertRaisesRegex(ValueError, m.CODE_NOT_LANDED + '.*outside'):
+            self.q.approve('request', {'rig': 'test', 'id': 'authorization'})
+
+    def test_approval_rechecks_code_dependencies_without_sealing_approval(self):
+        self.bead('request')
+        self.q.submit('request', self.spec)
+        authorization = {'rig': 'test', 'id': 'authorization'}
+        blocker = {'id': 'runner-change', 'status': 'open', 'dependency_type': 'blocks', 'issue_type': 'feature'}
+        self.bead('scope', dependencies=[blocker])
+        with self.assertRaisesRegex(ValueError, m.CODE_NOT_LANDED + '.*runner-change'):
+            self.q.approve('request', authorization)
+        folder = self.q.request_dir('request')
+        self.assertFalse((folder / 'approval.json').exists())
+        self.assertNotIn('labtech_approval', m.read(self.store)['request']['metadata'])
+        self.assertEqual(m.read(folder / 'request.json')['state'], 'pending_review')
+        self.bead('scope', dependencies=[dict(blocker, status='closed')])
+        self.assertEqual(self.q.approve('request', authorization)['state'], 'queued')
 
     def test_intake_returns_open_code_dependencies_to_requester(self):
         self.bead('request')
@@ -335,8 +474,10 @@ sys.exit(int(sys.argv[2]))
         self.assertEqual(len(self.q.attempts()), 0)
 
     def test_changed_input_fails_before_experiment(self):
-        self.queue()
-        self.script.write_text('raise Exception("MUST NOT EXECUTE")')
+        data = self.base / 'data.csv'
+        data.write_text('1,2,3\n')
+        self.queue(spec=dict(self.spec, inputs=[*self.spec['inputs'], str(data)], external_inputs=[str(data)]))
+        data.write_text('4,5,6\n')
         a = self.q.run_next()
         receipt = self.await_receipt(a['attempt_id'])
         self.assertEqual(receipt['exit_code'], 125)

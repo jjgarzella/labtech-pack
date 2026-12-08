@@ -31,6 +31,7 @@ PROCESS_GROUP_SCAN_TIMEOUT = 30
 WORKFLOW_REF_KEY = "labtech.workflow_ref"
 RIG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 CODE_NOT_LANDED = "code not landed; return to requester"
+REPOSITORY_UNAVAILABLE = "trusted repository verification unavailable; ask the queue operator or retry"
 
 
 def now():
@@ -42,10 +43,14 @@ def digest(data):
 
 
 def file_digest(path):
-    value = hashlib.sha256()
     with Path(path).open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            value.update(chunk)
+        return stream_digest(source)
+
+
+def stream_digest(source):
+    value = hashlib.sha256()
+    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+        value.update(chunk)
     return value.hexdigest()
 
 
@@ -227,10 +232,13 @@ class Queue:
             source_rig = next(iter(scope_rigs))
         if not isinstance(source_rig, str) or source_rig not in scope_rigs:
             raise ValueError(f"{CODE_NOT_LANDED}: source.rig must identify a rig in scope_beads")
-        repository = self.config.get("source_repositories", {}).get(source_rig)
+        repositories = self.config.get("source_repositories") or {}
+        if not isinstance(repositories, dict):
+            raise ValueError(f"{REPOSITORY_UNAVAILABLE}: invalid source_repositories mapping")
+        repository = repositories.get(source_rig)
         if not repository:
-            raise ValueError(f"{CODE_NOT_LANDED}: no trusted source repository configured for {source_rig}")
-        require_landed_revision(source["revision"], repository)
+            raise ValueError(f"{REPOSITORY_UNAVAILABLE}: no trusted source repository configured for {source_rig}")
+        require_landed_revision(source["revision"], repository, self.root / "source-cache", source_files(spec))
         for ref in spec["scope_beads"]:
             try:
                 bead = self.bead(ref)
@@ -263,11 +271,10 @@ class Queue:
         self.permitted({"rig": self.config["rig"], "id": rid}, request=True)
         validate_spec(spec)
         folder = self.request_dir(rid)
+        spec = dict(spec)
+        spec["input_sha256"] = {name: file_digest(name) for name in input_paths(spec)}
         if not folder.exists():
             self.check_intake(spec)
-        spec = dict(spec)
-        spec["input_sha256"] = {name: file_digest(name) for name in
-                                dict.fromkeys([*spec["inputs"], spec["argv"][0], spec["runtime"]["argv"][0]])}
         with lock(self.root / "state.lock"):
             if folder.exists():
                 if read(folder / "spec.json") != spec:
@@ -286,20 +293,30 @@ class Queue:
 
     def approve(self, rid, authorization):
         actor = self.actor(reviewers=True)
-        self.permitted({"rig": self.config["rig"], "id": rid}, request=True)
+        request_ref = {"rig": self.config["rig"], "id": rid}
+        self.permitted(request_ref, request=True)
         folder = self.request_dir(rid)
+        request_path = folder / "request.json"
+        record = read(request_path)
+        if record["state"] != "pending_review":
+            raise ValueError("only pending_review requests may be approved")
         self.permitted(authorization)
-        self.check_intake(read(folder / "spec.json"))
+        spec = read(folder / "spec.json")
+        if digest(encoded(spec)) != record["spec_sha256"]:
+            raise ValueError("request spec digest mismatch")
+        self.check_intake(spec)
         with lock(self.root / "state.lock"):
-            record = read(folder / "request.json")
+            record = read(request_path)
             if record["state"] != "pending_review":
                 raise ValueError("only pending_review requests may be approved")
+            self.permitted(request_ref, request=True)
+            self.permitted(authorization)
             approval = {"reviewer": actor, "at": now(), "authorization": authorization,
                         "spec_sha256": record["spec_sha256"]}
             self.gc("update", rid, "--set-metadata", "labtech_approval=" + json.dumps(approval))
             write(folder / "approval.json", approval)
             record["state"] = "queued"
-            write(folder / "request.json", record)
+            write(request_path, record)
         self.notify("Authorized labtech request " + rid + " queued; run labtech-queue formula.", folder)
         return record
 
@@ -502,6 +519,48 @@ def validate_spec(spec):
             raise ValueError("identity/secret values cannot be stored in spec.env; use a rig credential seam")
 
 
+def input_paths(spec):
+    return dict.fromkeys([*spec["inputs"], spec["argv"][0], spec["runtime"]["argv"][0]])
+
+
+def source_files(spec):
+    """Determine which sealed files must match the pinned tree."""
+    checkout = Path(spec["source"]["path"])
+    source = checkout.resolve()
+    cwd = Path(spec["cwd"])
+    sealed = {Path(name): name for name in input_paths(spec)}
+    executables = {Path(spec["argv"][0]), Path(spec["runtime"]["argv"][0])}
+    external = set()
+    for names, eligible in (
+        (spec.get("external_inputs", []), sealed.keys() - executables),
+        (spec["runtime"].get("external_executables", []), executables),
+    ):
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise ValueError("external paths must be a list of sealed absolute paths")
+        for name in names:
+            path = Path(name)
+            if path not in eligible or path.is_relative_to(checkout) or path.resolve().is_relative_to(source):
+                raise ValueError("external path must name an eligible file outside the source checkout: " + name)
+            external.add(path)
+
+    for argv in (spec["argv"], spec["runtime"]["argv"]):
+        for arg in argv[1:]:
+            operand = arg.partition("=")[2] if arg.startswith("-") and "=" in arg else arg
+            path = cwd / operand
+            if path.is_file() and path not in sealed:
+                raise ValueError(f"{CODE_NOT_LANDED}: list command file {path} in inputs")
+
+    files = []
+    for path, name in sealed.items():
+        if path in external:
+            continue
+        resolved = path.resolve()
+        if not resolved.is_relative_to(source):
+            raise ValueError(f"{CODE_NOT_LANDED}: {name} is outside the pinned source checkout")
+        files.append((resolved.relative_to(source).as_posix(), spec["input_sha256"][name]))
+    return files
+
+
 def repository_protocol(repository):
     if Path(repository).is_absolute():
         return "file"
@@ -526,35 +585,75 @@ def revision_in_refs(git, revision, ref_prefix, directory, env):
     ).strip())
 
 
-def require_landed_revision(revision, repository):
+def require_landed_revision(revision, repository, cache, files):
     if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
         raise ValueError(f"{CODE_NOT_LANDED}: pin the full Git commit ID")
-    protocol = repository_protocol(repository)
+    try:
+        protocol = repository_protocol(repository)
+    except (TypeError, ValueError):
+        raise ValueError(f"{REPOSITORY_UNAVAILABLE}: invalid trusted repository configuration") from None
     env = {key: os.environ[key] for key in ("PATH", "HOME", "SSH_AUTH_SOCK") if key in os.environ}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                GIT_ALLOW_PROTOCOL=protocol, GIT_TERMINAL_PROMPT="0")
-    git = ["git", "-c", "http.followRedirects=false"]
-    fetch = [*git, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--", repository]
+    git = ["git", "--no-replace-objects", "--literal-pathspecs", "-c", "http.followRedirects=false"]
+    fetch = [*git, "fetch", "--quiet", "--force", "--no-tags", "--no-recurse-submodules"]
     object_format = "sha256" if len(revision) == 64 else "sha1"
+    key = digest(encoded([repository, object_format]))
+    directory = cache / key
+    operation = "open the local repository cache"
     try:
-        with tempfile.TemporaryDirectory(prefix="labtech-intake-") as directory:
-            capture([*git, "init", "--bare", "--quiet", "--template=", "--object-format=" + object_format],
-                    cwd=directory, env=env)
+        cache.mkdir(mode=0o700, exist_ok=True)
+        with lock(cache / (key + ".lock")):
+            if not directory.exists():
+                with tempfile.TemporaryDirectory(dir=cache) as staging:
+                    pending = Path(staging) / "repo"
+                    capture([*git, "init", "--bare", "--quiet", "--template=",
+                             "--object-format=" + object_format, str(pending)], cwd=staging, env=env)
+                    pending.rename(directory)
+            operation = "discover the upstream default branch"
             default = subprocess.check_output(
                 [*git, "ls-remote", "--symref", "--", repository, "HEAD"], text=True,
                 cwd=directory, env=env, stderr=subprocess.PIPE, timeout=SUBPROCESS_PROBE_TIMEOUT,
             )
+            upstream_head = re.search(r"^([0-9a-f]+)\tHEAD$", default, flags=re.MULTILINE)
+            if upstream_head and len(upstream_head[1]) != len(revision):
+                raise ValueError(f"{CODE_NOT_LANDED}: revision {revision} uses the wrong Git object format")
             branch = re.search(r"^ref: (refs/heads/[^\t\n]+)\tHEAD$", default, flags=re.MULTILINE)
+            landed = False
             if branch:
-                capture([*fetch, branch[1] + ":refs/heads/default"], cwd=directory, env=env)
-                if revision_in_refs(git, revision, "refs/heads/default", directory, env):
-                    return
-            capture([*fetch, "refs/tags/*:refs/tags/*"], cwd=directory, env=env)
-            if revision_in_refs(git, revision, "refs/tags", directory, env):
-                return
-    except (OSError, subprocess.SubprocessError):
-        raise ValueError(f"{CODE_NOT_LANDED}: could not verify revision {revision} against the trusted repository") from None
-    raise ValueError(f"{CODE_NOT_LANDED}: revision {revision} is outside the trusted repository's default branch and tags")
+                operation = "refresh and check the upstream default branch"
+                capture([*fetch, "--", repository, branch[1] + ":refs/heads/default"], cwd=directory, env=env)
+                landed = revision_in_refs(git, revision, "refs/heads/default", directory, env)
+            if not landed:
+                operation = "refresh and check the published tags"
+                capture([*fetch, "--prune", "--", repository, "refs/tags/*:refs/tags/*"], cwd=directory, env=env)
+                landed = revision_in_refs(git, revision, "refs/tags", directory, env)
+            if not landed:
+                raise ValueError(f"{CODE_NOT_LANDED}: revision {revision} is outside the trusted repository's default branch and tags")
+
+            operation = "read source files from the pinned Git tree"
+            for path, expected in files:
+                entry = subprocess.check_output(
+                    [*git, "ls-tree", "-z", "--full-tree", revision, "--", path], cwd=directory, env=env,
+                    stderr=subprocess.PIPE, timeout=SUBPROCESS_PROBE_TIMEOUT,
+                )
+                fields = entry.partition(b"\t")[0].split()
+                if not fields or fields[0] not in (b"100644", b"100755"):
+                    raise ValueError(f"{CODE_NOT_LANDED}: {path} is not a regular file at {revision}")
+                with tempfile.TemporaryFile() as blob:
+                    subprocess.run([*git, "cat-file", "blob", fields[2].decode("ascii")], cwd=directory, env=env,
+                                   stdout=blob, stderr=subprocess.PIPE, check=True, timeout=SUBPROCESS_PROBE_TIMEOUT)
+                    blob.seek(0)
+                    if stream_digest(blob) != expected:
+                        raise ValueError(f"{CODE_NOT_LANDED}: {path} differs from the pinned file at {revision}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        if isinstance(exc, subprocess.TimeoutExpired):
+            detail = f"timed out after {SUBPROCESS_PROBE_TIMEOUT}s"
+        elif isinstance(exc, subprocess.CalledProcessError):
+            detail = f"Git exited with status {exc.returncode}"
+        else:
+            detail = exc.strerror or type(exc).__name__
+        raise ValueError(f"{REPOSITORY_UNAVAILABLE}: could not {operation} for {revision} ({detail})") from None
 
 
 def provenance(spec, folder):
@@ -572,7 +671,7 @@ def provenance(spec, folder):
     files = []
     input_dir = folder / "inputs"
     input_dir.mkdir()
-    for index, name in enumerate(dict.fromkeys([*spec["inputs"], spec["argv"][0], spec["runtime"]["argv"][0]])):
+    for index, name in enumerate(input_paths(spec)):
         src = Path(name)
         sha = file_digest(src)
         if sha != spec["input_sha256"][name]:

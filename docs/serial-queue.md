@@ -78,9 +78,12 @@ The queue operator registers each source rig's authoritative Git repository with
 Existing queues can add the equivalent `"source_repositories": {"RIG": "URL"}`
 mapping to `queue/config.json` while preserving their current state. Use HTTPS,
 an `ssh://` URL, or the absolute path of an operator-controlled local repository.
-Use normal SSH authentication, such as the operator's SSH agent, for private
-repositories. Landing checks use isolated Git configuration and permit only the
-transport named in the configured repository.
+Use a canonical HTTPS URL that works without redirects, interactive
+authentication, or a configured Git credential helper. For private repositories
+that require those HTTPS credentials, use SSH with operator-managed authentication
+such as an SSH agent. Landing checks use isolated Git configuration and permit
+only the configured transport. The queue keeps reusable Git objects under
+`queue/source-cache/` and refreshes the relevant upstream refs for each check.
 
 ## Submit, review, execute
 
@@ -109,15 +112,21 @@ reachable from the configured repository's default branch or a published tag.
 If the scope names multiple rigs, set `source.rig` to the source repository's
 rig and include a scope bead from that rig. When the scope names a single rig,
 intake uses that rig by default. Approval checks the authorization bead before
-contacting the repository.
+contacting the repository and rechecks the request and authorization holds
+before publishing approval.
 
-An unverifiable or unlanded revision returns `code not landed; return to requester`.
+An invalid or unlanded revision returns `code not landed; return to requester`.
 The same result applies to open direct blocking dependencies of a scope bead
 that are bugs, features, or `mol-polecat-implement` workflows. Intake ignores
 closed and tombstoned dependencies and nonblocking links such as tracking and
 parent links. Other open blocking dependencies and unreadable dependency data
 are reported for scope review. Existing dependency and hold checks still apply
 before launch.
+
+Missing repository configuration and failed Git verification produce
+`trusted repository verification unavailable`. George reports the failing
+operation to the queue operator. Restore access or retry a transient failure
+before approving the request.
 
 George tells the requester which revision or prerequisite needs attention and
 continues serving runnable requests. A rejected first submission leaves the
@@ -137,29 +146,37 @@ A spec is JSON with these required fields (replace every example value):
 {
   "purpose": "Exact authorized experiment and measurement plan",
   "worktree_owner": "agent owning this clean, isolated source checkout",
-  "argv": ["/absolute/runtime", "--project=/absolute/owned/worktree", "/absolute/experiment.jl"],
+  "argv": ["/absolute/runtime", "--project=/absolute/owned/worktree", "/absolute/owned/worktree/experiment.jl"],
   "cwd": "/absolute/owned/worktree",
   "source": {"rig": "source-rig", "path": "/absolute/owned/worktree", "revision": "full landed Git commit at HEAD"},
   "runtime": {
     "argv": ["/absolute/runtime", "--version"],
-    "expected": "exact approved runtime version"
+    "expected": "exact approved runtime version",
+    "external_executables": ["/absolute/runtime"]
   },
   "parameters": {"seed": 42, "sample_count": 1},
-  "inputs": ["/absolute/experiment.jl", "/absolute/owned/worktree/Project.toml", "/absolute/owned/worktree/Manifest.toml"],
+  "inputs": ["/absolute/owned/worktree/experiment.jl", "/absolute/owned/worktree/Project.toml", "/absolute/owned/worktree/Manifest.toml"],
   "scope_beads": [{"rig": "source-rig", "id": "original-task-id"}],
   "env": {"JULIA_NUM_THREADS": "1"}
 }
 ```
 
-Use exact argv, not an implicitly interpreted command string. Explicit
-`["/bin/bash", "-c", "..."]` is possible but review all quoting and input scripts.
-List every relevant script, input dataset, project, Manifest, recipe, preferences,
-and non-source runtime file in `inputs`. Source HEAD must match the approved
-revision and the checkout must be clean, including untracked files. Ignored
-runtime/configuration files still need explicit input evidence. Input/executable
-hashes are sealed on submission and rechecked before execution. Use a separate
-owned worktree when developing source; don't freeze or edit another actor's tree.
-Runtime probe argv is also authorized code and must be harmless and bounded. For
+Use exact argv. Keep experiment runners and harnesses, including those used by
+the runtime probe, in the pinned source tree. List scripts, input data, project
+and Manifest files, recipes, preferences, and files loaded indirectly in
+`inputs`. Direct file operands in the experiment or probe command must appear
+in the sealed files. Submission and approval compare their sealed hashes
+against regular files in the pinned commit. Place external data and runtime
+configuration outside the checkout and name their exact paths in both `inputs`
+and `external_inputs`. Name authorized external runtime executables in
+`runtime.external_executables`. George reviews these declarations against
+the authorization, including any shell expressions and indirectly loaded code.
+
+Source HEAD must match the approved revision and the checkout must be clean,
+including untracked files. All input and executable hashes are rechecked before
+execution. Use a separate owned worktree when developing source. An already
+sealed request that needs new external file declarations or a different pin needs
+a new request ID. Runtime probes must be harmless and bounded. For
 Julia runs, capture VERSION, active project and loaded dependency sources/image
 in the experiment's log; a version string alone cannot prove source/image identity.
 
