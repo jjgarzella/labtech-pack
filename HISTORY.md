@@ -96,3 +96,10 @@ and cycle formula are retained for explicit compatibility use; their automatic
 order was moved to `reference/orders/` so enabling George does not dispatch
 historical experiments. Existing lab books, experiment records and artifacts
 are retained. Current explicit scope and holds govern all new work.
+
+## 2026-12-08 — experiment intake
+
+The overseer assigned experiment code, review, and pull requests to the
+requesting crew. George reviews and runs experiments, records evidence, and
+analyzes results. Queue intake now checks landed source revisions and returns
+requests that still need code to the requester.

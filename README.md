@@ -35,6 +35,13 @@ none of them.
 Use the [serial queue workflow](docs/serial-queue.md): `labtech-queue` is George's
 formula for explicit authorized submissions. Durable request/run/attempt records
 and an inherited process lock enforce one experiment across conversation restarts.
+
+Requesters own experiment code and its review. Complete, review, and land any
+required code before submitting, then pin the landed commit in the spec. Intake
+checks the source remote's default branch and published tags. George returns
+requests that still need code with a concrete note and serves other runnable
+requests.
+
 The 12-hour `labtech-reconcile` order runs an independent bounded observer. It
 checkpoints the serial ledger, follows configured coordinator ownership and
 linked request/workflow/review duties, detects stale unclaimed reconciliation

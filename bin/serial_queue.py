@@ -18,6 +18,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import threading
 import uuid
@@ -28,6 +29,7 @@ SUBPROCESS_PROBE_TIMEOUT = 30
 PROCESS_GROUP_SCAN_TIMEOUT = 30
 WORKFLOW_REF_KEY = "labtech.workflow_ref"
 RIG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+CODE_NOT_LANDED = "code not landed; return to requester"
 
 
 def now():
@@ -216,13 +218,44 @@ class Queue:
             raise ValueError("actor must be " + ", ".join(allowed))
         return actor
 
+    def check_intake(self, spec):
+        require_landed_revision(spec["source"])
+        for ref in spec["scope_beads"]:
+            try:
+                bead = self.bead(ref)
+                dependencies = (bead.get("dependencies") or []) if isinstance(bead, dict) else None
+                if not isinstance(dependencies, list):
+                    raise ValueError("invalid dependency list")
+            except (IndexError, OSError, ValueError, subprocess.SubprocessError):
+                print(f"Could not read scope dependencies on {ref['id']}. Review the scope bead.", file=sys.stderr)
+                continue
+            for dep in dependencies:
+                if not isinstance(dep, dict) or not dep.get("status"):
+                    print(f"Unreadable dependency on scope bead {ref['id']}. Review the scope bead.", file=sys.stderr)
+                    continue
+                if dep["status"] in ("closed", "tombstone"):
+                    continue
+                dep_id = dep.get("id") or dep.get("depends_on_id") or "unknown bead"
+                metadata = dep.get("metadata")
+                if isinstance(metadata, dict):
+                    formula = metadata.get("gc.formula_name") or str(metadata.get("gc.step_id", "")).partition(".")[0]
+                else:
+                    formula = None
+                if dep.get("issue_type") in ("bug", "feature") or formula == "mol-polecat-implement":
+                    raise ValueError(f"{CODE_NOT_LANDED}: scope bead {ref['id']} depends on open code work {dep_id}")
+                if dep.get("dependency_type", dep.get("type", "blocks")) == "blocks":
+                    print(f"Scope bead {ref['id']} has open dependency {dep_id}. Check whether it requires code.",
+                          file=sys.stderr)
+
     def submit(self, rid, spec):
         self.permitted({"rig": self.config["rig"], "id": rid}, request=True)
         validate_spec(spec)
+        folder = self.request_dir(rid)
+        if not folder.exists():
+            self.check_intake(spec)
         spec = dict(spec)
         spec["input_sha256"] = {name: file_digest(name) for name in
                                 dict.fromkeys([*spec["inputs"], spec["argv"][0], spec["runtime"]["argv"][0]])}
-        folder = self.request_dir(rid)
         with lock(self.root / "state.lock"):
             if folder.exists():
                 if read(folder / "spec.json") != spec:
@@ -241,9 +274,10 @@ class Queue:
 
     def approve(self, rid, authorization):
         actor = self.actor(reviewers=True)
-        self.permitted(authorization)
         self.permitted({"rig": self.config["rig"], "id": rid}, request=True)
         folder = self.request_dir(rid)
+        self.check_intake(read(folder / "spec.json"))
+        self.permitted(authorization)
         with lock(self.root / "state.lock"):
             record = read(folder / "request.json")
             if record["state"] != "pending_review":
@@ -454,6 +488,46 @@ def validate_spec(spec):
     for key in spec.get("env", {}):
         if key.startswith("GC_") or re.search(r"SECRET|TOKEN|PASSWORD|CREDENTIAL|API_KEY|ANON_KEY", key, re.I):
             raise ValueError("identity/secret values cannot be stored in spec.env; use a rig credential seam")
+
+
+def require_landed_revision(source):
+    revision = source["revision"]
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
+        raise ValueError(f"{CODE_NOT_LANDED}: pin the full Git commit ID")
+    path = source["path"]
+    git = ["git", "-C", path]
+    try:
+        remotes = capture([*git, "remote"]).splitlines()
+        if "origin" in remotes:
+            remote = "origin"
+        elif len(remotes) == 1:
+            remote = remotes[0]
+        else:
+            raise ValueError(f"{CODE_NOT_LANDED}: the source checkout needs origin or a single configured remote")
+
+        default = capture([*git, "ls-remote", "--symref", "--", remote, "HEAD"])
+        refspecs = ["refs/tags/*:refs/tags/*"]
+        if any(line.startswith("ref: refs/heads/") and line.endswith("\tHEAD") for line in default.splitlines()):
+            refspecs.append("HEAD:refs/heads/default")
+        url = capture([*git, "remote", "get-url", "--", remote])
+        object_format = capture([*git, "rev-parse", "--show-object-format"])
+        with tempfile.TemporaryDirectory(prefix="labtech-intake-") as directory:
+            capture(["git", "init", "--bare", "--quiet", "--object-format=" + object_format, directory])
+            scratch = ["git", "--git-dir=" + directory]
+            # Borrow existing objects without fetching into the requester's checkout.
+            if capture([*git, "rev-parse", "--is-shallow-repository"]) == "false":
+                objects = capture([*git, "rev-parse", "--git-path", "objects"])
+                (Path(directory) / "objects/info/alternates").write_text(str(Path(path, objects).resolve()) + "\n")
+            capture([*scratch, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--", url, *refspecs],
+                    cwd=path)
+            containing_refs = subprocess.check_output(
+                [*scratch, "for-each-ref", "--contains=" + revision, "--format=%(refname)",
+                 "refs/heads/default", "refs/tags"],
+                stderr=subprocess.PIPE, timeout=SUBPROCESS_PROBE_TIMEOUT).strip()
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError(f"{CODE_NOT_LANDED}: could not verify revision {revision} against the source remote") from None
+    if not containing_refs:
+        raise ValueError(f"{CODE_NOT_LANDED}: revision {revision} is outside the remote default branch and tags")
 
 
 def provenance(spec, folder):

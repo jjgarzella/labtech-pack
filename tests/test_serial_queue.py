@@ -1,4 +1,5 @@
 import importlib.util
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -27,8 +28,11 @@ class SerialQueueTest(unittest.TestCase):
         self.source = self.base / 'source'
         self.source.mkdir()
         subprocess.run(['git', 'init', '-q', str(self.source)], check=True)
-        subprocess.run(['git', '-C', str(self.source), '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'empty', '--allow-empty'], check=True)
-        self.revision = m.capture(['git', '-C', str(self.source), 'rev-parse', 'HEAD'])
+        self.revision = self.commit_source('initial')
+        self.remote = self.base / 'remote.git'
+        subprocess.run(['git', 'init', '-q', '--bare', '--initial-branch=trunk', str(self.remote)], check=True)
+        self.git('remote', 'add', 'origin', str(self.remote))
+        self.git('push', '-q', 'origin', 'HEAD:refs/heads/trunk')
         self.store = self.base / 'beads.json'
         m.write(self.store, {})
         self.gc = self.base / 'gc-fake'
@@ -89,9 +93,19 @@ sys.exit(int(sys.argv[2]))
         self.env.stop()
         self.tmp.cleanup()
 
-    def bead(self, rid, status='open', metadata=None):
+    def git(self, *args):
+        return m.capture(['git', '-C', str(self.source), '-c', 'user.name=Test',
+                          '-c', 'user.email=test@example.com', *args])
+
+    def commit_source(self, message):
+        self.git('commit', '-q', '--allow-empty', '-m', message)
+        return self.git('rev-parse', 'HEAD')
+
+    def bead(self, rid, status='open', metadata=None, dependencies=None):
         data = m.read(self.store)
         data[rid] = {'id': rid, 'status': status, 'metadata': metadata or {}}
+        if dependencies is not None:
+            data[rid]['dependencies'] = dependencies
         m.write(self.store, data)
 
     def queue(self, rid='request', spec=None):
@@ -114,6 +128,78 @@ sys.exit(int(sys.argv[2]))
             time.sleep(.03)
         logs = list(self.root.glob('attempts/*/supervisor.log'))
         self.fail('no completion: ' + '\n'.join(p.read_text() for p in logs))
+
+    def test_intake_accepts_ancestor_of_remote_default_branch(self):
+        upstream = self.base / 'upstream'
+        self.git('clone', '-q', str(self.remote), str(upstream))
+        git = ['git', '-C', str(upstream), '-c', 'user.name=Test', '-c', 'user.email=test@example.com']
+        m.capture([*git, 'commit', '-q', '--allow-empty', '-m', 'advance trunk'])
+        tip = m.capture([*git, 'rev-parse', 'HEAD'])
+        m.capture([*git, 'push', '-q'])
+
+        self.queue()
+        self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git('cat-file', '-e', tip)
+
+    def test_intake_rejects_remote_feature_branch_and_local_only_tag(self):
+        revision = self.commit_source('feature branch')
+        self.git('push', '-q', 'origin', 'HEAD:refs/heads/draft')
+        self.git('tag', 'local-only')
+        candidate = dict(self.spec, source=dict(self.spec['source'], revision=revision))
+        spec_path = self.base / 'request.json'
+        m.write(spec_path, candidate)
+        self.bead('request')
+
+        result = subprocess.run([sys.executable, str(MODULE), '--home', str(self.home),
+                                 'submit', '--request', 'request', '--spec', str(spec_path)],
+                                capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('code not landed; return to requester', result.stderr)
+        self.assertIn(revision, result.stderr)
+        self.assertFalse(self.q.request_dir('request').exists())
+        self.assertFalse((self.root / 'active.json').exists())
+
+    def test_intake_accepts_ancestor_of_published_annotated_tag(self):
+        revision = self.commit_source('release branch')
+        self.commit_source('tagged release')
+        self.git('tag', '-a', 'release', '-m', 'reviewed release')
+        self.git('push', '-q', 'origin', 'refs/tags/release')
+        self.git('checkout', '-q', '--detach', revision)
+        candidate = dict(self.spec, source=dict(self.spec['source'], revision=revision))
+        self.queue(spec=candidate)
+        self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
+
+    def test_approval_rechecks_landing_for_pending_requests(self):
+        revision = self.commit_source('temporary release')
+        self.git('tag', 'release')
+        self.git('push', '-q', 'origin', 'refs/tags/release')
+        candidate = dict(self.spec, source=dict(self.spec['source'], revision=revision))
+        self.bead('request')
+        submitted = self.q.submit('request', candidate)
+        self.git('push', '-q', 'origin', ':refs/tags/release')
+
+        self.assertEqual(self.q.submit('request', candidate), submitted)
+        with self.assertRaisesRegex(ValueError, 'code not landed; return to requester'):
+            self.q.approve('request', {'rig': 'test', 'id': 'authorization'})
+        folder = self.q.request_dir('request')
+        self.assertFalse((folder / 'approval.json').exists())
+        self.assertEqual(m.read(folder / 'request.json')['state'], 'pending_review')
+
+    def test_intake_returns_open_code_dependencies_to_requester(self):
+        self.bead('request')
+        self.bead('scope', dependencies=[{'id': 'runner-change', 'status': 'in_progress',
+                                         'dependency_type': 'blocks', 'issue_type': 'feature'}])
+        with self.assertRaisesRegex(ValueError, 'code not landed; return to requester.*runner-change'):
+            self.q.submit('request', self.spec)
+        self.assertFalse(self.q.request_dir('request').exists())
+
+    def test_unreadable_scope_dependencies_do_not_block_intake(self):
+        candidate = dict(self.spec, scope_beads=[{'rig': 'test', 'id': 'missing-scope'}])
+        with patch('sys.stderr', new_callable=StringIO) as stderr:
+            self.queue(spec=candidate)
+        self.assertIn('Could not read scope dependencies on missing-scope', stderr.getvalue())
+        self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
 
     def test_serial_restart_receipt_and_no_completed_rerun(self):
         slow = dict(self.spec, argv=[sys.executable, str(self.script), '.7', '0'])

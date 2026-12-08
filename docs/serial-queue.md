@@ -91,6 +91,21 @@ The reference uses the form `rig:<rig>/<bead-id>`. A different existing link is
 an error and must be reconciled by the request owner; the helper never overwrites
 it. Unsubmitted and preparing requests remain visible to George, so record the
 workflow reference as soon as the workflow bead exists.
+
+The requesting crew member owns all required code changes and their review.
+Finish, review, and land that code before submission. Pin the full landed commit
+in `source.revision`. Submission and approval check whether the commit is
+reachable from the source remote's default branch or a published tag. The
+checkout's `origin` is used when configured, otherwise its sole remote is used.
+
+An unverifiable or unlanded revision, or an open code dependency identified on
+a scope bead, returns `code not landed; return to requester`. George tells the
+requester which revision or prerequisite needs attention and continues serving
+runnable requests. If landing the code changes the pinned revision, submit
+a new request with the updated spec. Other open blocking dependencies and
+unreadable dependency data are reported for scope review. Existing dependency
+and hold checks still apply before launch.
+
 Other agents submit with `submit --request ID --spec /absolute/spec.json`.
 Submission seals input/executable hashes, stores the immutable spec and stable
 request/run IDs, links the bead to the ledger, and nudges George. Resubmitting the
@@ -104,7 +119,7 @@ A spec is JSON with these required fields (replace every example value):
   "worktree_owner": "agent owning this clean, isolated source checkout",
   "argv": ["/absolute/runtime", "--project=/absolute/owned/worktree", "/absolute/experiment.jl"],
   "cwd": "/absolute/owned/worktree",
-  "source": {"path": "/absolute/owned/worktree", "revision": "full git HEAD"},
+  "source": {"path": "/absolute/owned/worktree", "revision": "full landed Git commit at HEAD"},
   "runtime": {
     "argv": ["/absolute/runtime", "--version"],
     "expected": "exact approved runtime version"
