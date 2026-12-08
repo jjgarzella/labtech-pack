@@ -71,7 +71,7 @@ raise Exception(a)
         self.gc.chmod(0o755)
         m.write(self.root / 'config.json', {'city': str(self.base), 'rig': 'test', 'target': 'test/george',
                 'reviewers': ['test/george'], 'gc': str(self.gc), 'machine': m.host()['machine'], 'lab_book': 'lab',
-                'source_repositories': {'test': str(self.remote)}})
+                'source_repositories': {'test': str(self.remote)}, 'external_runtimes': {sys.executable: 'python'}})
         (self.root / 'requests').mkdir()
         (self.root / 'attempts').mkdir()
         self.env = patch.dict(os.environ, {'GC_AGENT': 'test/george'})
@@ -238,10 +238,12 @@ raise Exception(a)
         mappings = {'test': str(self.remote), 'other': str(alternate)}
         m.capture([sys.executable, str(MODULE), '--home', str(home), 'init', '--city', str(self.base),
                    '--rig', 'test', '--target', 'test/george', '--lab-book', 'lab', '--gc', str(self.gc),
-                   '--reviewer', 'test/george', '--source-repository', 'test=' + mappings['test'],
+                   '--reviewer', 'test/george', '--external-runtime', sys.executable + '=python',
+                   '--source-repository', 'test=' + mappings['test'],
                    '--source-repository', 'other=' + mappings['other']])
         queue = m.Queue(home)
         self.assertEqual(queue.config['source_repositories'], mappings)
+        self.assertEqual(queue.config['external_runtimes'], {sys.executable: 'python'})
         self.bead('request')
         self.bead('other-scope')
         more_scope = [*self.spec['scope_beads'], {'rig': 'other', 'id': 'other-scope'}]
@@ -270,16 +272,19 @@ raise Exception(a)
             self.q.submit('request', self.spec)
         self.assertFalse(self.q.request_dir('request').exists())
 
-    def test_intake_checks_runtime_probe_and_all_direct_command_file_operands(self):
+    def test_intake_checks_the_runtime_probe_script(self):
         self.bead('request')
         harness = self.base / 'probe.py'
         harness.write_text('print("Python")\n')
         runtime = dict(self.spec['runtime'], argv=[sys.executable, str(harness)])
         candidate = dict(self.spec, runtime=runtime)
-        with self.assertRaisesRegex(ValueError, 'list command file .*probe.py in inputs'):
+        with self.assertRaisesRegex(ValueError, 'seal the runner script .*probe.py'):
             self.q.submit('request', candidate)
         with self.assertRaisesRegex(ValueError, 'probe.py is outside the pinned source checkout'):
             self.q.submit('request', dict(candidate, inputs=[*self.spec['inputs'], str(harness)]))
+        with self.assertRaisesRegex(ValueError, 'seal the runner script .*probe.py'):
+            self.q.submit('request', dict(candidate, inputs=[*self.spec['inputs'], str(harness)],
+                                          external_inputs=[str(harness)]))
         landed = self.source / harness.name
         landed.write_bytes(harness.read_bytes())
         self.git('add', landed.name)
@@ -290,6 +295,78 @@ raise Exception(a)
                          source=dict(self.spec['source'], revision=revision))
         self.assertEqual(self.q.submit('request', candidate)['state'], 'pending_review')
 
+    def test_intake_rejects_ineligible_external_paths(self):
+        external = self.base / 'external'
+        external.write_text('external input or executable\n')
+        external.chmod(0o755)
+        self.bead('request')
+        for candidate in (
+            dict(self.spec, external_inputs=[str(self.script)]),
+            dict(self.spec, inputs=[*self.spec['inputs'], str(external)],
+                 runtime=dict(self.spec['runtime'], external_executables=[sys.executable, str(external)])),
+        ):
+            with self.subTest(candidate=candidate):
+                with self.assertRaisesRegex(ValueError, 'eligible file outside the source checkout'):
+                    self.q.submit('request', candidate)
+        for candidate in (
+            dict(self.spec, argv=[str(external)],
+                 runtime=dict(self.spec['runtime'], external_executables=[sys.executable, str(external)])),
+            dict(self.spec, runtime=dict(self.spec['runtime'], argv=[str(external), '--version'],
+                                         external_executables=[sys.executable, str(external)])),
+        ):
+            with self.subTest(candidate=candidate):
+                with self.assertRaisesRegex(ValueError, 'external runtime is not operator-approved'):
+                    self.q.submit('request', candidate)
+        self.assertFalse(self.q.request_dir('request').exists())
+
+    def test_intake_rejects_an_external_alias_for_a_pinned_runner(self):
+        alias = self.base / 'runner.py'
+        alias.symlink_to(self.script)
+        self.bead('request')
+        with self.assertRaisesRegex(ValueError, 'seal the runner script .*runner.py'):
+            self.q.submit('request', dict(self.spec, argv=[sys.executable, str(alias)]))
+        self.assertFalse(self.q.request_dir('request').exists())
+
+    def test_intake_rejects_runtime_modes_without_a_pinned_script(self):
+        self.bead('request')
+        for args in ([], ['-c', 'print(1)'], ['-m', 'runner'], ['-']):
+            with self.subTest(args=args):
+                with self.assertRaisesRegex(ValueError, 'python requires a pinned script operand'):
+                    self.q.submit('request', dict(self.spec, argv=[sys.executable, *args]))
+        self.assertFalse(self.q.request_dir('request').exists())
+
+    def test_intake_checks_julia_project_and_runner(self):
+        runtime = self.base / 'julia'
+        runtime.write_text('test runtime fixture')
+        self.q.config['external_runtimes'][str(runtime)] = 'julia'
+        project = self.source / 'Project.toml'
+        project.touch()
+        self.git('add', project.name)
+        revision = self.commit_source('landed project')
+        self.git('push', '-q', 'origin', 'HEAD:refs/heads/trunk')
+        external_project = self.base / 'Project.toml'
+        external_project.touch()
+        argv = [str(runtime), '--startup-file=no', '--project=' + str(self.base), str(self.script)]
+        candidate = dict(self.spec, argv=argv, source=dict(self.spec['source'], revision=revision),
+                         inputs=[str(self.script), str(external_project)], external_inputs=[str(external_project)],
+                         runtime={'argv': [str(runtime), '--version'], 'expected': 'Julia',
+                                  'external_executables': [str(runtime)]})
+        self.bead('request')
+        with self.assertRaisesRegex(ValueError, 'seal the Julia project file in the pinned checkout'):
+            self.q.submit('request', candidate)
+        self.queue(spec=dict(candidate, argv=[*argv[:2], '--project=.', self.script.name],
+                             inputs=[str(self.script), str(project)], external_inputs=[]))
+
+    def test_intake_normalizes_the_script_path_and_leaves_runner_arguments_opaque(self):
+        (self.source / 'scripts').mkdir()
+        candidate = dict(self.spec, argv=[sys.executable, 'scripts/../' + self.script.name,
+                                         '.1', '0', '--label=README.md', 'x' * 4096])
+        self.bead('request')
+        self.q.submit('request', candidate)
+        (self.source / 'README.md').touch()
+        record = self.q.approve('request', {'rig': 'test', 'id': 'authorization'})
+        self.assertEqual(record['state'], 'queued')
+
     def test_intake_preserves_explicit_external_data_authorization(self):
         data = self.base / 'data.csv'
         data.write_text('1,2,3\n')
@@ -299,6 +376,65 @@ raise Exception(a)
         with self.assertRaisesRegex(ValueError, m.CODE_NOT_LANDED + '.*data.csv is outside'):
             self.q.submit('request', candidate)
         self.queue(spec=dict(candidate, external_inputs=[str(data)]))
+
+    def test_intake_rechecks_request_hold_before_sealing(self):
+        self.bead('request')
+        intake = self.q.check_intake
+
+        def hold_after_intake(spec):
+            intake(spec)
+            self.bead('request', metadata={'dispatch_hold': True})
+
+        with patch.object(self.q, 'check_intake', side_effect=hold_after_intake):
+            with self.assertRaisesRegex(ValueError, 'explicit hold on request'):
+                self.q.submit('request', self.spec)
+        self.assertFalse(self.q.request_dir('request').exists())
+        self.assertEqual(m.read(self.store)['request']['metadata'], {'dispatch_hold': True})
+
+    def test_approval_rejects_spec_digest_mismatch_before_intake(self):
+        self.bead('request')
+        self.q.submit('request', self.spec)
+        folder = self.q.request_dir('request')
+        spec_path = folder / 'spec.json'
+        m.write(spec_path, dict(m.read(spec_path), purpose='changed after submission'))
+        with patch.object(self.q, 'check_intake') as intake:
+            with self.assertRaisesRegex(ValueError, 'request spec digest mismatch'):
+                self.q.approve('request', {'rig': 'test', 'id': 'authorization'})
+            intake.assert_not_called()
+        self.assertEqual(m.read(folder / 'request.json')['state'], 'pending_review')
+        self.assertFalse((folder / 'approval.json').exists())
+        self.assertNotIn('labtech_approval', m.read(self.store)['request']['metadata'])
+
+    def test_intake_streams_multiple_pinned_blobs_in_one_git_process(self):
+        empty = self.source / 'empty input'
+        empty.touch()
+        binary = self.source / 'binary\tinput\n'
+        binary.write_bytes(b'\0\n\xff' * 400000)
+        self.git('add', empty.name, binary.name)
+        revision = self.commit_source('landed inputs')
+        self.git('push', '-q', 'origin', 'HEAD:refs/heads/trunk')
+        candidate = dict(self.spec, source=dict(self.spec['source'], revision=revision),
+                         inputs=[str(self.script), str(empty), str(binary)])
+        self.bead('request')
+        with patch.object(subprocess, 'Popen', wraps=subprocess.Popen) as popen:
+            self.q.submit('request', candidate)
+        commands = [call.args[0] for call in popen.call_args_list]
+        self.assertEqual(sum('ls-tree' in command for command in commands), 1)
+        self.assertEqual(sum('cat-file' in command and '--batch' in command for command in commands), 1)
+
+    def test_intake_rejects_a_pinned_nonregular_entry(self):
+        link = self.source / 'input-link'
+        link.symlink_to(self.script.name)
+        self.git('add', link.name)
+        revision = self.commit_source('landed symlink')
+        self.git('push', '-q', 'origin', 'HEAD:refs/heads/trunk')
+        link.unlink()
+        link.write_bytes(self.script.read_bytes())
+        candidate = dict(self.spec, source=dict(self.spec['source'], revision=revision),
+                         inputs=[str(self.script), str(link)])
+        self.bead('request')
+        with self.assertRaisesRegex(ValueError, 'input-link is not a regular file'):
+            self.q.submit('request', candidate)
 
     def test_approval_checks_authorization_before_intake(self):
         self.bead('request')

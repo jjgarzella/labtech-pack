@@ -54,9 +54,13 @@ FunSearch authorization. Old lab books, IDs, pidfiles and logs remain untouched.
 
 ## Initialize once per served rig
 
-Use Python 3.9+ on macOS or Linux; catalog resolution separately needs Python 3.11+
-(`tomllib`). Run with absolute paths. The local filesystem must implement POSIX
-flock and atomic replace/fsync. A queue is **one host only**; do not put it on NFS,
+Use Python 3.9+ on macOS or Linux. Catalog resolution separately needs Python
+3.11+ (`tomllib`). Intake needs Git 2.29 or later on the queue process's PATH
+to initialize the repository cache with `git init --object-format`.
+[Git init documentation](https://git-scm.com/docs/git-init/2.29.0)
+
+Run with absolute paths. The local filesystem must implement POSIX flock and
+atomic replace/fsync. A queue is **one host only**; do not put it on NFS,
 copy it to a second machine and run there, or bypass it with another dispatcher.
 Remote execution needs a separately reviewed host-side ownership/receipt protocol.
 
@@ -65,6 +69,7 @@ python3 "$LABTECH_PACK/bin/serial_queue.py" --home "$LABTECH_HOME" init \
   --city "$GC_CITY" --rig math-experiments \
   --target math-experiments/labtech.george --lab-book mx-p03 \
   --source-repository 'math-experiments=ssh://git@git.example.com/lab/math-experiments.git' \
+  --external-runtime '/absolute/operator-managed/julia=julia' \
   --reviewer gasvillage.mayor --reviewer math-experiments/labtech.george
 ```
 
@@ -84,6 +89,12 @@ that require those HTTPS credentials, use SSH with operator-managed authenticati
 such as an SSH agent. Landing checks use isolated Git configuration and permit
 only the configured transport. The queue keeps reusable Git objects under
 `queue/source-cache/` and refreshes the relevant upstream refs for each check.
+
+Register each approved executable installed outside the checkout with
+`--external-runtime PATH=KIND`. Use an exact absolute executable path maintained
+by the operator. Supported kinds are `python` and `julia`. Existing queues can
+add the equivalent `"external_runtimes": {"/absolute/runtime": "julia"}` mapping
+to `queue/config.json`.
 
 ## Submit, review, execute
 
@@ -111,9 +122,9 @@ in `source.revision`. Submission and approval check whether the commit is
 reachable from the configured repository's default branch or a published tag.
 If the scope names multiple rigs, set `source.rig` to the source repository's
 rig and include a scope bead from that rig. When the scope names a single rig,
-intake uses that rig by default. Approval checks the authorization bead before
-contacting the repository and rechecks the request and authorization holds
-before publishing approval.
+intake uses that rig by default. Submission refreshes the request hold check
+before sealing. Approval checks the authorization bead before contacting the
+repository and refreshes both hold checks before publishing approval.
 
 An invalid or unlanded revision returns `code not landed; return to requester`.
 The same result applies to open direct blocking dependencies of a scope bead
@@ -140,13 +151,19 @@ Submission seals input/executable hashes, stores the immutable spec and stable
 request/run IDs, links the bead to the ledger, and nudges George. Resubmitting the
 same ID/spec is idempotent. A different spec requires a **new request**.
 
+On upgrade, pending requests go through intake at approval, including when an
+idempotent resubmission has returned their existing record. Requests already
+approved use the recorded authorization and existing preflight checks at launch.
+Operators can inspect the approval timestamp to identify requests approved
+before the intake check was introduced.
+
 A spec is JSON with these required fields (replace every example value):
 
 ```json
 {
   "purpose": "Exact authorized experiment and measurement plan",
   "worktree_owner": "agent owning this clean, isolated source checkout",
-  "argv": ["/absolute/runtime", "--project=/absolute/owned/worktree", "/absolute/owned/worktree/experiment.jl"],
+  "argv": ["/absolute/runtime", "--startup-file=no", "--project=/absolute/owned/worktree", "/absolute/owned/worktree/experiment.jl"],
   "cwd": "/absolute/owned/worktree",
   "source": {"rig": "source-rig", "path": "/absolute/owned/worktree", "revision": "full landed Git commit at HEAD"},
   "runtime": {
@@ -161,16 +178,29 @@ A spec is JSON with these required fields (replace every example value):
 }
 ```
 
-Use exact argv. Keep experiment runners and harnesses, including those used by
-the runtime probe, in the pinned source tree. List scripts, input data, project
-and Manifest files, recipes, preferences, and files loaded indirectly in
-`inputs`. Direct file operands in the experiment or probe command must appear
-in the sealed files. Submission and approval compare their sealed hashes
-against regular files in the pinned commit. Place external data and runtime
-configuration outside the checkout and name their exact paths in both `inputs`
-and `external_inputs`. Name authorized external runtime executables in
-`runtime.external_executables`. George reviews these declarations against
-the authorization, including any shell expressions and indirectly loaded code.
+Use exact argv. List scripts, input data, project and Manifest files, recipes,
+preferences, and files loaded indirectly in `inputs`. Submission and approval
+compare the sealed source file hashes against regular files in the pinned commit.
+Place authorized external data outside the checkout and name its exact paths
+in both `inputs` and `external_inputs`. The queue seals those hashes and
+rechecks them before execution.
+
+Name operator-approved runtimes in `runtime.external_executables`. Their
+hashes are also sealed and rechecked. Intake checks the command and probe
+separately. Each may run an executable from the pinned tree or use a registered
+runtime with one of the following command forms.
+
+- Python accepts a sealed script operand from the pinned tree, optionally
+  preceded by `-B`, `-I`, or `-u`.
+- Julia accepts `--startup-file=no --project=DIR SCRIPT` with a sealed project
+  file and script from the pinned tree. Use the actual project directory.
+- A version probe may use the runtime with a single `--version` argument.
+
+Relative script and project paths are resolved from `cwd`. Each landed
+runner defines the meaning of its own arguments, including which arguments
+accept external data. George reviews those arguments and any indirectly loaded
+code against the authorization. Land an adapter or harness if an experiment
+needs a different runtime invocation.
 
 Source HEAD must match the approved revision and the checkout must be clean,
 including untracked files. All input and executable hashes are rechecked before

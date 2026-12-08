@@ -32,6 +32,7 @@ WORKFLOW_REF_KEY = "labtech.workflow_ref"
 RIG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 CODE_NOT_LANDED = "code not landed; return to requester"
 REPOSITORY_UNAVAILABLE = "trusted repository verification unavailable; ask the queue operator or retry"
+EXTERNAL_RUNTIME_KINDS = ("python", "julia")
 
 
 def now():
@@ -47,10 +48,18 @@ def file_digest(path):
         return stream_digest(source)
 
 
-def stream_digest(source):
+def stream_digest(source, size=None):
     value = hashlib.sha256()
-    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+    chunk_size = 1024 * 1024
+    while size != 0:
+        chunk = source.read(chunk_size if size is None else min(size, chunk_size))
+        if not chunk:
+            if size is not None:
+                raise OSError("truncated Git blob")
+            break
         value.update(chunk)
+        if size is not None:
+            size -= len(chunk)
     return value.hexdigest()
 
 
@@ -238,7 +247,10 @@ class Queue:
         repository = repositories.get(source_rig)
         if not repository:
             raise ValueError(f"{REPOSITORY_UNAVAILABLE}: no trusted source repository configured for {source_rig}")
-        require_landed_revision(source["revision"], repository, self.root / "source-cache", source_files(spec))
+        runtimes = self.config.get("external_runtimes", {})
+        if not isinstance(runtimes, dict):
+            raise ValueError("invalid external_runtimes queue configuration")
+        require_landed_revision(source["revision"], repository, self.root / "source-cache", source_files(spec, runtimes))
         for ref in spec["scope_beads"]:
             try:
                 bead = self.bead(ref)
@@ -268,7 +280,8 @@ class Queue:
                       file=sys.stderr)
 
     def submit(self, rid, spec):
-        self.permitted({"rig": self.config["rig"], "id": rid}, request=True)
+        request_ref = {"rig": self.config["rig"], "id": rid}
+        self.permitted(request_ref, request=True)
         validate_spec(spec)
         folder = self.request_dir(rid)
         spec = dict(spec)
@@ -280,6 +293,7 @@ class Queue:
                 if read(folder / "spec.json") != spec:
                     raise ValueError("request id already has a different immutable spec")
                 return read(folder / "request.json")
+            self.permitted(request_ref, request=True)
             folder.mkdir()
             write(folder / "spec.json", spec)
             record = {"request_id": rid, "run_id": "run-" + uuid.uuid4().hex,
@@ -523,7 +537,46 @@ def input_paths(spec):
     return dict.fromkeys([*spec["inputs"], spec["argv"][0], spec["runtime"]["argv"][0]])
 
 
-def source_files(spec):
+def require_runner_inputs(argv, kind, cwd, checkout, pinned, probe):
+    # Interpret only the approved runtime prefix. Arguments after the landed
+    # runner belong to that runner's interface and are reviewed with the spec.
+    def is_pinned(path):
+        # Allow equivalent spellings within the checkout. An outside symlink
+        # to a sealed file would leave the command operand itself unsealed.
+        nominal = Path(os.path.abspath(path))
+        if nominal.is_relative_to(checkout):
+            nominal = checkout.resolve() / nominal.relative_to(checkout)
+        return nominal in pinned and path.resolve() == nominal
+
+    args = argv[1:]
+    if probe and args == ["--version"]:
+        return
+    if kind == "python":
+        while args and args[0] in ("-B", "-I", "-u"):
+            args = args[1:]
+    else:
+        if not args or args[0] != "--startup-file=no":
+            raise ValueError(f"{CODE_NOT_LANDED}: Julia runner requires --startup-file=no")
+        if len(args) < 2 or not args[1].startswith("--project="):
+            raise ValueError(f"{CODE_NOT_LANDED}: Julia runner requires an explicit pinned --project directory")
+        project = args[1].removeprefix("--project=")
+        if not project or project.startswith("@"):
+            raise ValueError(f"{CODE_NOT_LANDED}: Julia runner requires an explicit pinned --project directory")
+        directory = cwd / project
+        project_file = directory / "JuliaProject.toml"
+        if not project_file.is_file():
+            project_file = directory / "Project.toml"
+        if not is_pinned(project_file):
+            raise ValueError(f"{CODE_NOT_LANDED}: seal the Julia project file in the pinned checkout: {project_file}")
+        args = args[2:]
+    if not args or not args[0] or args[0].startswith("-"):
+        raise ValueError(f"{CODE_NOT_LANDED}: {kind} requires a pinned script operand")
+    script = cwd / args[0]
+    if not is_pinned(script):
+        raise ValueError(f"{CODE_NOT_LANDED}: seal the runner script in the pinned checkout: {script}")
+
+
+def source_files(spec, runtimes):
     """Determine which sealed files must match the pinned tree."""
     checkout = Path(spec["source"]["path"])
     source = checkout.resolve()
@@ -543,13 +596,7 @@ def source_files(spec):
                 raise ValueError("external path must name an eligible file outside the source checkout: " + name)
             external.add(path)
 
-    for argv in (spec["argv"], spec["runtime"]["argv"]):
-        for arg in argv[1:]:
-            operand = arg.partition("=")[2] if arg.startswith("-") and "=" in arg else arg
-            path = cwd / operand
-            if path.is_file() and path not in sealed:
-                raise ValueError(f"{CODE_NOT_LANDED}: list command file {path} in inputs")
-
+    pinned = set()
     files = []
     for path, name in sealed.items():
         if path in external:
@@ -557,7 +604,15 @@ def source_files(spec):
         resolved = path.resolve()
         if not resolved.is_relative_to(source):
             raise ValueError(f"{CODE_NOT_LANDED}: {name} is outside the pinned source checkout")
+        pinned.add(resolved)
         files.append((resolved.relative_to(source).as_posix(), spec["input_sha256"][name]))
+    for argv, probe in ((spec["argv"], False), (spec["runtime"]["argv"], True)):
+        if Path(argv[0]) not in external:
+            continue
+        kind = runtimes.get(argv[0])
+        if kind not in EXTERNAL_RUNTIME_KINDS:
+            raise ValueError(f"{CODE_NOT_LANDED}: external runtime is not operator-approved: {argv[0]}")
+        require_runner_inputs(argv, kind, cwd, checkout, pinned, probe)
     return files
 
 
@@ -583,6 +638,67 @@ def revision_in_refs(git, revision, ref_prefix, directory, env):
         [*git, "for-each-ref", "--contains=" + revision, "--format=%(refname)", ref_prefix],
         cwd=directory, env=env, stderr=subprocess.PIPE, timeout=SUBPROCESS_PROBE_TIMEOUT,
     ).strip())
+
+
+def verify_pinned_files(git, revision, files, directory, env):
+    if not files:
+        return
+    paths = list(dict.fromkeys(path for path, _ in files))
+    objects = {}
+    # Bound each argument list and keep Git's NUL-delimited filenames literal.
+    for offset in range(0, len(paths), 64):
+        batch = paths[offset:offset + 64]
+        entries = subprocess.check_output(
+            [*git, "ls-tree", "-z", "--full-tree", revision, "--", *batch], cwd=directory, env=env,
+            stderr=subprocess.PIPE, timeout=SUBPROCESS_PROBE_TIMEOUT,
+        )
+        for entry in entries.split(b"\0"):
+            if entry:
+                metadata, _, path = entry.partition(b"\t")
+                mode, kind, oid = metadata.split()
+                if mode in (b"100644", b"100755") and kind == b"blob":
+                    objects[os.fsdecode(path)] = oid
+        for path in batch:
+            if path not in objects:
+                raise ValueError(f"{CODE_NOT_LANDED}: {path} is not a regular file at {revision}")
+
+    # Send only object IDs through the temporary file. Stream blob contents
+    # directly from one Git child, with a deadline covering blocking reads.
+    command = [*git, "cat-file", "--batch"]
+    with tempfile.TemporaryFile() as requests:
+        for path, _ in files:
+            requests.write(objects[path] + b"\n")
+        requests.seek(0)
+        with subprocess.Popen(command, cwd=directory, env=env, stdin=requests,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+            expired = threading.Event()
+
+            def timeout():
+                expired.set()
+                process.kill()
+
+            timer = threading.Timer(SUBPROCESS_PROBE_TIMEOUT, timeout)
+            timer.start()
+            try:
+                for path, expected in files:
+                    header = process.stdout.readline(256).split()
+                    if (len(header) != 3 or header[:2] != [objects[path], b"blob"]
+                            or not header[2].isdigit()):
+                        raise OSError("invalid Git blob header")
+                    actual = stream_digest(process.stdout, int(header[2]))
+                    if process.stdout.read(1) != b"\n":
+                        raise OSError("invalid Git blob terminator")
+                    if actual != expected:
+                        raise ValueError(f"{CODE_NOT_LANDED}: {path} differs from the pinned file at {revision}")
+                if status := process.wait():
+                    raise subprocess.CalledProcessError(status, command)
+            finally:
+                timer.cancel()
+                timer.join()
+                if process.poll() is None:
+                    process.kill()
+                if expired.is_set():
+                    raise subprocess.TimeoutExpired(command, SUBPROCESS_PROBE_TIMEOUT)
 
 
 def require_landed_revision(revision, repository, cache, files):
@@ -632,27 +748,14 @@ def require_landed_revision(revision, repository, cache, files):
                 raise ValueError(f"{CODE_NOT_LANDED}: revision {revision} is outside the trusted repository's default branch and tags")
 
             operation = "read source files from the pinned Git tree"
-            for path, expected in files:
-                entry = subprocess.check_output(
-                    [*git, "ls-tree", "-z", "--full-tree", revision, "--", path], cwd=directory, env=env,
-                    stderr=subprocess.PIPE, timeout=SUBPROCESS_PROBE_TIMEOUT,
-                )
-                fields = entry.partition(b"\t")[0].split()
-                if not fields or fields[0] not in (b"100644", b"100755"):
-                    raise ValueError(f"{CODE_NOT_LANDED}: {path} is not a regular file at {revision}")
-                with tempfile.TemporaryFile() as blob:
-                    subprocess.run([*git, "cat-file", "blob", fields[2].decode("ascii")], cwd=directory, env=env,
-                                   stdout=blob, stderr=subprocess.PIPE, check=True, timeout=SUBPROCESS_PROBE_TIMEOUT)
-                    blob.seek(0)
-                    if stream_digest(blob) != expected:
-                        raise ValueError(f"{CODE_NOT_LANDED}: {path} differs from the pinned file at {revision}")
+            verify_pinned_files(git, revision, files, directory, env)
     except (OSError, subprocess.SubprocessError) as exc:
         if isinstance(exc, subprocess.TimeoutExpired):
             detail = f"timed out after {SUBPROCESS_PROBE_TIMEOUT}s"
         elif isinstance(exc, subprocess.CalledProcessError):
             detail = f"Git exited with status {exc.returncode}"
         else:
-            detail = exc.strerror or type(exc).__name__
+            detail = exc.strerror or str(exc) or type(exc).__name__
         raise ValueError(f"{REPOSITORY_UNAVAILABLE}: could not {operation} for {revision} ({detail})") from None
 
 
@@ -790,6 +893,7 @@ def main():
     init.add_argument("--gc", default=shutil.which("gc"))
     init.add_argument("--reviewer", action="append", required=True)
     init.add_argument("--source-repository", action="append", default=[], metavar="RIG=URL")
+    init.add_argument("--external-runtime", action="append", default=[], metavar="PATH=KIND")
     submit = sub.add_parser("submit")
     submit.add_argument("--request", required=True)
     submit.add_argument("--spec", required=True)
@@ -821,11 +925,18 @@ def main():
                 raise ValueError("--source-repository requires a unique RIG=URL mapping")
             repository_protocol(repository)
             repositories[rig] = repository
+        runtimes = {}
+        for mapping in args.external_runtime:
+            path, separator, kind = mapping.rpartition("=")
+            if not separator or not Path(path).is_absolute() or kind not in EXTERNAL_RUNTIME_KINDS or path in runtimes:
+                raise ValueError("--external-runtime requires a unique absolute PATH=python or PATH=julia")
+            runtimes[path] = kind
         root = Path(args.home).resolve() / "queue"
         root.mkdir(parents=True, exist_ok=True)
         config = {"city": str(Path(args.city).resolve()), "rig": args.rig, "target": args.target,
                   "lab_book": args.lab_book, "reviewers": args.reviewer, "gc": str(Path(args.gc).resolve()),
-                  "machine": host()["machine"], "created_at": now(), "source_repositories": repositories}
+                  "machine": host()["machine"], "created_at": now(), "source_repositories": repositories,
+                  "external_runtimes": runtimes}
         with lock(root / "state.lock"):
             if (root / "config.json").exists():
                 raise ValueError("already initialized; preserve existing queue configuration")
