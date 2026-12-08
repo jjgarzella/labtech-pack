@@ -59,7 +59,8 @@ raise Exception(a)
 ''')
         self.gc.chmod(0o755)
         m.write(self.root / 'config.json', {'city': str(self.base), 'rig': 'test', 'target': 'test/george',
-                'reviewers': ['test/george'], 'gc': str(self.gc), 'machine': m.host()['machine'], 'lab_book': 'lab'})
+                'reviewers': ['test/george'], 'gc': str(self.gc), 'machine': m.host()['machine'], 'lab_book': 'lab',
+                'source_repositories': {'test': str(self.remote)}})
         (self.root / 'requests').mkdir()
         (self.root / 'attempts').mkdir()
         self.env = patch.dict(os.environ, {'GC_AGENT': 'test/george'})
@@ -137,7 +138,10 @@ sys.exit(int(sys.argv[2]))
         tip = m.capture([*git, 'rev-parse', 'HEAD'])
         m.capture([*git, 'push', '-q'])
 
-        self.queue()
+        with patch.object(m, 'capture', wraps=m.capture) as capture:
+            self.queue()
+        fetches = [call.args[0] for call in capture.call_args_list if 'fetch' in call.args[0]]
+        self.assertEqual([argv[-1] for argv in fetches], ['refs/heads/trunk:refs/heads/default'] * 2)
         self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
         with self.assertRaises(subprocess.CalledProcessError):
             self.git('cat-file', '-e', tip)
@@ -170,6 +174,55 @@ sys.exit(int(sys.argv[2]))
         self.queue(spec=candidate)
         self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
 
+    def test_intake_rejects_published_annotated_tag_object_as_commit_pin(self):
+        self.git('tag', '-a', 'release', '-m', 'reviewed release')
+        self.git('push', '-q', 'origin', 'refs/tags/release')
+        tag = self.git('rev-parse', 'refs/tags/release')
+        self.bead('request')
+        candidate = dict(self.spec, source=dict(self.spec['source'], revision=tag))
+        with self.assertRaisesRegex(ValueError, 'code not landed; return to requester.*commit object'):
+            self.q.submit('request', candidate)
+        self.assertFalse(self.q.request_dir('request').exists())
+
+    def test_intake_uses_trusted_transport_for_discovery_and_fetch(self):
+        self.git('config', 'protocol.file.allow', 'never')
+        with patch.dict(os.environ, {'GIT_ALLOW_PROTOCOL': 'https'}):
+            self.queue()
+        self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
+
+    def test_intake_cannot_prove_landing_from_requester_remote(self):
+        fork = self.base / 'fork.git'
+        m.capture(['git', 'init', '-q', '--bare', '--initial-branch=trunk', str(fork)])
+        self.git('remote', 'set-url', 'origin', str(fork))
+        revision = self.commit_source('unpublished in the project')
+        self.git('tag', 'release')
+        self.git('push', '-q', 'origin', 'HEAD:refs/heads/trunk', 'refs/tags/release')
+        self.bead('request')
+        candidate = dict(self.spec, source=dict(self.spec['source'], revision=revision))
+        with self.assertRaisesRegex(ValueError, 'code not landed; return to requester.*' + revision):
+            self.q.submit('request', candidate)
+        self.assertFalse(self.q.request_dir('request').exists())
+
+    def test_intake_requires_trusted_repository_for_scoped_source_rig(self):
+        self.bead('request')
+        candidate = dict(self.spec, source=dict(self.spec['source'], rig='unscoped'))
+        with self.assertRaisesRegex(ValueError, 'source.rig must identify a rig in scope_beads'):
+            self.q.submit('request', candidate)
+        self.q.config.pop('source_repositories')
+        with self.assertRaisesRegex(ValueError, 'no trusted source repository configured for test'):
+            self.q.submit('request', self.spec)
+        self.assertFalse(self.q.request_dir('request').exists())
+
+    def test_approval_checks_authorization_before_intake(self):
+        self.bead('request')
+        self.q.submit('request', self.spec)
+        self.bead('authorization', status='blocked')
+        with patch.object(self.q, 'check_intake') as intake:
+            with self.assertRaisesRegex(ValueError, 'held/blocked bead: authorization'):
+                self.q.approve('request', {'rig': 'test', 'id': 'authorization'})
+            intake.assert_not_called()
+        self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'pending_review')
+
     def test_approval_rechecks_landing_for_pending_requests(self):
         revision = self.commit_source('temporary release')
         self.git('tag', 'release')
@@ -193,6 +246,28 @@ sys.exit(int(sys.argv[2]))
         with self.assertRaisesRegex(ValueError, 'code not landed; return to requester.*runner-change'):
             self.q.submit('request', self.spec)
         self.assertFalse(self.q.request_dir('request').exists())
+
+    def test_intake_returns_blocking_implementation_workflow_to_requester(self):
+        self.bead('request')
+        self.bead('scope', dependencies=[{'id': 'implementation', 'status': 'in_progress',
+                                         'dependency_type': 'blocks', 'issue_type': 'task',
+                                         'metadata': {'gc.formula_name': 'mol-polecat-implement'}}])
+        with self.assertRaisesRegex(ValueError, 'code not landed; return to requester.*implementation'):
+            self.q.submit('request', self.spec)
+        self.assertFalse(self.q.request_dir('request').exists())
+
+    def test_intake_ignores_nonblocking_links_and_reports_ambiguous_blockers(self):
+        self.bead('scope', dependencies=[
+            {'id': 'related-feature', 'status': 'open', 'dependency_type': 'tracks', 'issue_type': 'feature'},
+            {'id': 'parent-workflow', 'status': 'open', 'dependency_type': 'parent-child', 'issue_type': 'task',
+             'metadata': {'gc.formula_name': 'mol-polecat-implement'}},
+            {'id': 'possibly-code', 'status': 'open', 'dependency_type': 'blocks', 'issue_type': 'task'},
+        ])
+        with patch('sys.stderr', new_callable=StringIO) as stderr:
+            self.queue()
+        note = 'Scope bead scope has open dependency possibly-code. Check whether it requires code.\n'
+        self.assertEqual(stderr.getvalue(), note * 2)
+        self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
 
     def test_unreadable_scope_dependencies_do_not_block_intake(self):
         candidate = dict(self.spec, scope_beads=[{'rig': 'test', 'id': 'missing-scope'}])

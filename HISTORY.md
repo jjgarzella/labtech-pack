@@ -101,5 +101,6 @@ are retained. Current explicit scope and holds govern all new work.
 
 The overseer assigned experiment code, review, and pull requests to the
 requesting crew. George reviews and runs experiments, records evidence, and
-analyzes results. Queue intake now checks landed source revisions and returns
-requests that still need code to the requester.
+analyzes results. Queue intake verifies landed source revisions against
+operator-configured repositories and returns requests that still need code to
+the requester.

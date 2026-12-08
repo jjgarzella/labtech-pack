@@ -38,9 +38,9 @@ and an inherited process lock enforce one experiment across conversation restart
 
 Requesters own experiment code and its review. Complete, review, and land any
 required code before submitting, then pin the landed commit in the spec. Intake
-checks the source remote's default branch and published tags. George returns
-requests that still need code with a concrete note and serves other runnable
-requests.
+checks the default branch and published tags of the repository configured for
+the source rig. George returns requests that still need code with a concrete
+note and serves other runnable requests.
 
 The 12-hour `labtech-reconcile` order runs an independent bounded observer. It
 checkpoints the serial ledger, follows configured coordinator ownership and

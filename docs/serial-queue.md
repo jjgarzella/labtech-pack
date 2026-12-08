@@ -64,6 +64,7 @@ Remote execution needs a separately reviewed host-side ownership/receipt protoco
 python3 "$LABTECH_PACK/bin/serial_queue.py" --home "$LABTECH_HOME" init \
   --city "$GC_CITY" --rig math-experiments \
   --target math-experiments/labtech.george --lab-book mx-p03 \
+  --source-repository 'math-experiments=ssh://git@git.example.com/lab/math-experiments.git' \
   --reviewer gasvillage.mayor --reviewer math-experiments/labtech.george
 ```
 
@@ -71,6 +72,15 @@ python3 "$LABTECH_PACK/bin/serial_queue.py" --home "$LABTECH_HOME" init \
 George address, lab book and permitted reviewing actors. Initialize is explicit;
 reconciliation will not invent or replace a configuration. Existing config refuses
 reinitialization. Do not edit config/ledger to clear an occupied slot.
+
+The queue operator registers each source rig's authoritative Git repository with
+`--source-repository RIG=URL`. Repeat this option for additional source rigs.
+Existing queues can add the equivalent `"source_repositories": {"RIG": "URL"}`
+mapping to `queue/config.json` while preserving their current state. Use HTTPS,
+an `ssh://` URL, or the absolute path of an operator-controlled local repository.
+Use normal SSH authentication, such as the operator's SSH agent, for private
+repositories. Landing checks use isolated Git configuration and permit only the
+transport named in the configured repository.
 
 ## Submit, review, execute
 
@@ -95,16 +105,26 @@ workflow reference as soon as the workflow bead exists.
 The requesting crew member owns all required code changes and their review.
 Finish, review, and land that code before submission. Pin the full landed commit
 in `source.revision`. Submission and approval check whether the commit is
-reachable from the source remote's default branch or a published tag. The
-checkout's `origin` is used when configured, otherwise its sole remote is used.
+reachable from the configured repository's default branch or a published tag.
+If the scope names multiple rigs, set `source.rig` to the source repository's
+rig and include a scope bead from that rig. When the scope names a single rig,
+intake uses that rig by default. Approval checks the authorization bead before
+contacting the repository.
 
-An unverifiable or unlanded revision, or an open code dependency identified on
-a scope bead, returns `code not landed; return to requester`. George tells the
-requester which revision or prerequisite needs attention and continues serving
-runnable requests. If landing the code changes the pinned revision, submit
-a new request with the updated spec. Other open blocking dependencies and
-unreadable dependency data are reported for scope review. Existing dependency
-and hold checks still apply before launch.
+An unverifiable or unlanded revision returns `code not landed; return to requester`.
+The same result applies to open direct blocking dependencies of a scope bead
+that are bugs, features, or `mol-polecat-implement` workflows. Intake ignores
+closed and tombstoned dependencies and nonblocking links such as tracking and
+parent links. Other open blocking dependencies and unreadable dependency data
+are reported for scope review. Existing dependency and hold checks still apply
+before launch.
+
+George tells the requester which revision or prerequisite needs attention and
+continues serving runnable requests. A rejected first submission leaves the
+spec unsealed, so the requester can correct it and submit under the same request
+ID. A rejected approval leaves the sealed request pending review. Once the
+prerequisite is resolved, retry approval if the spec is still valid. If the
+pinned revision or any other spec field must change, submit a new request.
 
 Other agents submit with `submit --request ID --spec /absolute/spec.json`.
 Submission seals input/executable hashes, stores the immutable spec and stable
@@ -119,7 +139,7 @@ A spec is JSON with these required fields (replace every example value):
   "worktree_owner": "agent owning this clean, isolated source checkout",
   "argv": ["/absolute/runtime", "--project=/absolute/owned/worktree", "/absolute/experiment.jl"],
   "cwd": "/absolute/owned/worktree",
-  "source": {"path": "/absolute/owned/worktree", "revision": "full landed Git commit at HEAD"},
+  "source": {"rig": "source-rig", "path": "/absolute/owned/worktree", "revision": "full landed Git commit at HEAD"},
   "runtime": {
     "argv": ["/absolute/runtime", "--version"],
     "expected": "exact approved runtime version"

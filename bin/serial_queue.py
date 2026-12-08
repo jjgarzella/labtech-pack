@@ -23,6 +23,7 @@ import time
 import threading
 import uuid
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 
 SUBPROCESS_PROBE_TIMEOUT = 30
@@ -219,7 +220,17 @@ class Queue:
         return actor
 
     def check_intake(self, spec):
-        require_landed_revision(spec["source"])
+        scope_rigs = {ref["rig"] for ref in spec["scope_beads"] if ref.get("rig")}
+        source = spec["source"]
+        source_rig = source.get("rig")
+        if source_rig is None and len(scope_rigs) == 1:
+            source_rig = next(iter(scope_rigs))
+        if not isinstance(source_rig, str) or source_rig not in scope_rigs:
+            raise ValueError(f"{CODE_NOT_LANDED}: source.rig must identify a rig in scope_beads")
+        repository = self.config.get("source_repositories", {}).get(source_rig)
+        if not repository:
+            raise ValueError(f"{CODE_NOT_LANDED}: no trusted source repository configured for {source_rig}")
+        require_landed_revision(source["revision"], repository)
         for ref in spec["scope_beads"]:
             try:
                 bead = self.bead(ref)
@@ -230,6 +241,8 @@ class Queue:
                 print(f"Could not read scope dependencies on {ref['id']}. Review the scope bead.", file=sys.stderr)
                 continue
             for dep in dependencies:
+                if isinstance(dep, dict) and dep.get("dependency_type", dep.get("type", "blocks")) != "blocks":
+                    continue
                 if not isinstance(dep, dict) or not dep.get("status"):
                     print(f"Unreadable dependency on scope bead {ref['id']}. Review the scope bead.", file=sys.stderr)
                     continue
@@ -243,9 +256,8 @@ class Queue:
                     formula = None
                 if dep.get("issue_type") in ("bug", "feature") or formula == "mol-polecat-implement":
                     raise ValueError(f"{CODE_NOT_LANDED}: scope bead {ref['id']} depends on open code work {dep_id}")
-                if dep.get("dependency_type", dep.get("type", "blocks")) == "blocks":
-                    print(f"Scope bead {ref['id']} has open dependency {dep_id}. Check whether it requires code.",
-                          file=sys.stderr)
+                print(f"Scope bead {ref['id']} has open dependency {dep_id}. Check whether it requires code.",
+                      file=sys.stderr)
 
     def submit(self, rid, spec):
         self.permitted({"rig": self.config["rig"], "id": rid}, request=True)
@@ -276,8 +288,8 @@ class Queue:
         actor = self.actor(reviewers=True)
         self.permitted({"rig": self.config["rig"], "id": rid}, request=True)
         folder = self.request_dir(rid)
-        self.check_intake(read(folder / "spec.json"))
         self.permitted(authorization)
+        self.check_intake(read(folder / "spec.json"))
         with lock(self.root / "state.lock"):
             record = read(folder / "request.json")
             if record["state"] != "pending_review":
@@ -490,44 +502,59 @@ def validate_spec(spec):
             raise ValueError("identity/secret values cannot be stored in spec.env; use a rig credential seam")
 
 
-def require_landed_revision(source):
-    revision = source["revision"]
+def repository_protocol(repository):
+    if Path(repository).is_absolute():
+        return "file"
+    url = urlsplit(repository)
+    if url.scheme in ("https", "ssh") and url.hostname and url.password is None:
+        return url.scheme
+    raise ValueError("trusted source repository must be an HTTPS URL, SSH URL or absolute local path")
+
+
+def revision_in_refs(git, revision, ref_prefix, directory, env):
+    resolved = subprocess.run(
+        [*git, "cat-file", "--batch-check=%(objectname) %(objecttype)"], input=revision + "\n", text=True,
+        capture_output=True, check=True, cwd=directory, env=env, timeout=SUBPROCESS_PROBE_TIMEOUT,
+    ).stdout.strip()
+    if resolved == revision + " missing":
+        return False
+    if resolved != revision + " commit":
+        raise ValueError(f"{CODE_NOT_LANDED}: revision {revision} must identify a Git commit object")
+    return bool(subprocess.check_output(
+        [*git, "for-each-ref", "--contains=" + revision, "--format=%(refname)", ref_prefix],
+        cwd=directory, env=env, stderr=subprocess.PIPE, timeout=SUBPROCESS_PROBE_TIMEOUT,
+    ).strip())
+
+
+def require_landed_revision(revision, repository):
     if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
         raise ValueError(f"{CODE_NOT_LANDED}: pin the full Git commit ID")
-    path = source["path"]
-    git = ["git", "-C", path]
+    protocol = repository_protocol(repository)
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "SSH_AUTH_SOCK") if key in os.environ}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_ALLOW_PROTOCOL=protocol, GIT_TERMINAL_PROMPT="0")
+    git = ["git", "-c", "http.followRedirects=false"]
+    fetch = [*git, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--", repository]
+    object_format = "sha256" if len(revision) == 64 else "sha1"
     try:
-        remotes = capture([*git, "remote"]).splitlines()
-        if "origin" in remotes:
-            remote = "origin"
-        elif len(remotes) == 1:
-            remote = remotes[0]
-        else:
-            raise ValueError(f"{CODE_NOT_LANDED}: the source checkout needs origin or a single configured remote")
-
-        default = capture([*git, "ls-remote", "--symref", "--", remote, "HEAD"])
-        refspecs = ["refs/tags/*:refs/tags/*"]
-        if any(line.startswith("ref: refs/heads/") and line.endswith("\tHEAD") for line in default.splitlines()):
-            refspecs.append("HEAD:refs/heads/default")
-        url = capture([*git, "remote", "get-url", "--", remote])
-        object_format = capture([*git, "rev-parse", "--show-object-format"])
         with tempfile.TemporaryDirectory(prefix="labtech-intake-") as directory:
-            capture(["git", "init", "--bare", "--quiet", "--object-format=" + object_format, directory])
-            scratch = ["git", "--git-dir=" + directory]
-            # Borrow existing objects without fetching into the requester's checkout.
-            if capture([*git, "rev-parse", "--is-shallow-repository"]) == "false":
-                objects = capture([*git, "rev-parse", "--git-path", "objects"])
-                (Path(directory) / "objects/info/alternates").write_text(str(Path(path, objects).resolve()) + "\n")
-            capture([*scratch, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--", url, *refspecs],
-                    cwd=path)
-            containing_refs = subprocess.check_output(
-                [*scratch, "for-each-ref", "--contains=" + revision, "--format=%(refname)",
-                 "refs/heads/default", "refs/tags"],
-                stderr=subprocess.PIPE, timeout=SUBPROCESS_PROBE_TIMEOUT).strip()
+            capture([*git, "init", "--bare", "--quiet", "--template=", "--object-format=" + object_format],
+                    cwd=directory, env=env)
+            default = subprocess.check_output(
+                [*git, "ls-remote", "--symref", "--", repository, "HEAD"], text=True,
+                cwd=directory, env=env, stderr=subprocess.PIPE, timeout=SUBPROCESS_PROBE_TIMEOUT,
+            )
+            branch = re.search(r"^ref: (refs/heads/[^\t\n]+)\tHEAD$", default, flags=re.MULTILINE)
+            if branch:
+                capture([*fetch, branch[1] + ":refs/heads/default"], cwd=directory, env=env)
+                if revision_in_refs(git, revision, "refs/heads/default", directory, env):
+                    return
+            capture([*fetch, "refs/tags/*:refs/tags/*"], cwd=directory, env=env)
+            if revision_in_refs(git, revision, "refs/tags", directory, env):
+                return
     except (OSError, subprocess.SubprocessError):
-        raise ValueError(f"{CODE_NOT_LANDED}: could not verify revision {revision} against the source remote") from None
-    if not containing_refs:
-        raise ValueError(f"{CODE_NOT_LANDED}: revision {revision} is outside the remote default branch and tags")
+        raise ValueError(f"{CODE_NOT_LANDED}: could not verify revision {revision} against the trusted repository") from None
+    raise ValueError(f"{CODE_NOT_LANDED}: revision {revision} is outside the trusted repository's default branch and tags")
 
 
 def provenance(spec, folder):
@@ -663,6 +690,7 @@ def main():
         init.add_argument("--" + name, required=True)
     init.add_argument("--gc", default=shutil.which("gc"))
     init.add_argument("--reviewer", action="append", required=True)
+    init.add_argument("--source-repository", action="append", default=[], metavar="RIG=URL")
     submit = sub.add_parser("submit")
     submit.add_argument("--request", required=True)
     submit.add_argument("--spec", required=True)
@@ -687,11 +715,18 @@ def main():
     supervisor.add_argument("--fd", type=int, required=True)
     args = parser.parse_args()
     if args.command == "init":
+        repositories = {}
+        for mapping in args.source_repository:
+            rig, separator, repository = mapping.partition("=")
+            if not separator or not RIG_NAME_RE.fullmatch(rig) or rig in repositories:
+                raise ValueError("--source-repository requires a unique RIG=URL mapping")
+            repository_protocol(repository)
+            repositories[rig] = repository
         root = Path(args.home).resolve() / "queue"
         root.mkdir(parents=True, exist_ok=True)
         config = {"city": str(Path(args.city).resolve()), "rig": args.rig, "target": args.target,
                   "lab_book": args.lab_book, "reviewers": args.reviewer, "gc": str(Path(args.gc).resolve()),
-                  "machine": host()["machine"], "created_at": now()}
+                  "machine": host()["machine"], "created_at": now(), "source_repositories": repositories}
         with lock(root / "state.lock"):
             if (root / "config.json").exists():
                 raise ValueError("already initialized; preserve existing queue configuration")
