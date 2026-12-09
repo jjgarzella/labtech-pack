@@ -542,7 +542,8 @@ def published_tags_for_revision(git, tags, revision, env):
             objects = set(capture([*git, "for-each-ref", "--contains=" + revision,
                                    "--format=%(objectname) %(*objectname)",
                                    "refs/tags", "refs/heads", "refs/remotes"], env=env).split())
-        except subprocess.CalledProcessError:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            # Ranking is optional; the published tags are still checked below.
             objects = set()
         preferred_tag = next((ref for ref, oids in tags.items() if not oids.isdisjoint(objects)), None)
     if preferred_tag:
@@ -560,6 +561,9 @@ def require_landed_revision(source):
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE"):
         source_env.pop(key, None)
+    # capture() merges stderr into stdout, so Git tracing would corrupt parsed output.
+    for key in [key for key in source_env if key.startswith("GIT_TRACE")]:
+        source_env.pop(key)
 
     def has_pinned_commit(repo, env):
         try:

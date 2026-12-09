@@ -284,6 +284,28 @@ sys.exit(int(sys.argv[2]))
         with self.assertRaises(subprocess.CalledProcessError):
             self.git('cat-file', '-e', tip)
 
+    def test_intake_tag_ranking_timeout_still_checks_published_tags(self):
+        revision, _ = self.publish_descendant_tag()
+        candidate = dict(self.spec, source=dict(self.spec['source'], revision=revision))
+        real_capture = m.capture
+
+        def capture(command, cwd=None, env=None):
+            # Only the optional ranking walk over the requester's checkout times out.
+            if '-C' in command and any(arg.startswith('--contains=') for arg in command):
+                raise subprocess.TimeoutExpired(command, m.SUBPROCESS_PROBE_TIMEOUT)
+            return real_capture(command, cwd=cwd, env=env)
+
+        with patch.object(m, 'capture', side_effect=capture):
+            self.queue(spec=candidate)
+        self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
+
+    def test_intake_ignores_git_tracing_in_the_environment(self):
+        revision = self.git('rev-parse', 'HEAD')
+        candidate = dict(self.spec, source=dict(self.spec['source'], revision=revision))
+        with patch.dict(os.environ, GIT_TRACE='1', GIT_TRACE_PACKET='1'):
+            self.queue(spec=candidate)
+        self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
+
     def test_intake_continues_after_default_fetch_timeout_and_vanished_tag(self):
         revision = self.commit_source('tagged ancestor')
         self.commit_source('release tip')
