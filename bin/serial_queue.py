@@ -18,6 +18,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import threading
 import uuid
@@ -28,6 +29,7 @@ SUBPROCESS_PROBE_TIMEOUT = 30
 PROCESS_GROUP_SCAN_TIMEOUT = 30
 WORKFLOW_REF_KEY = "labtech.workflow_ref"
 RIG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+CODE_NOT_LANDED = "code not landed; return to requester"
 
 
 def now():
@@ -153,8 +155,7 @@ class Queue:
         data = json.loads(self.gc("show", ref["id"], "--json", rig=ref["rig"]))
         return data[0] if isinstance(data, list) else data
 
-    def permitted(self, ref, request=False):
-        bead = self.bead(ref)
+    def check_holds(self, ref, bead, request=False):
         meta = bead.get("metadata") or {}
         if bead["status"] in ("blocked", "deferred", "tombstone"):
             raise ValueError("held/blocked bead: " + ref["id"])
@@ -163,6 +164,10 @@ class Queue:
         for key in ("dispatch_hold", "pause_requested", "coordinator_review_required"):
             if meta.get(key) not in (None, "", False, "false", "0"):
                 raise ValueError("explicit hold on " + ref["id"] + ": " + key)
+
+    def permitted(self, ref, request=False):
+        bead = self.bead(ref)
+        self.check_holds(ref, bead, request=request)
         for dep in bead.get("dependencies", []):
             if dep.get("dependency_type", dep.get("type", "blocks")) == "blocks" and dep.get("status") != "closed":
                 raise ValueError("unresolved dependency on " + ref["id"])
@@ -216,13 +221,52 @@ class Queue:
             raise ValueError("actor must be " + ", ".join(allowed))
         return actor
 
+    def check_intake(self, spec, check_scope_holds=False):
+        for ref in spec["scope_beads"]:
+            try:
+                bead = self.bead(ref)
+            except (IndexError, OSError, ValueError, subprocess.SubprocessError):
+                bead = None
+            dependencies = None
+            if isinstance(bead, dict):
+                if check_scope_holds and "status" in bead:
+                    self.check_holds(ref, bead)
+                dependencies = bead.get("dependencies") or []
+            if not isinstance(dependencies, list):
+                print(f"Could not read scope dependencies on {ref['id']}. Review the scope bead.", file=sys.stderr)
+                continue
+            for dep in dependencies:
+                if not isinstance(dep, dict) or not dep.get("status"):
+                    print(f"Unreadable dependency on scope bead {ref['id']}. Review the scope bead.", file=sys.stderr)
+                    continue
+                if dep["status"] in ("closed", "tombstone"):
+                    continue
+                dep_id = dep.get("id") or dep.get("depends_on_id") or "unknown bead"
+                metadata = dep.get("metadata")
+                if isinstance(metadata, dict):
+                    formula = metadata.get("gc.formula_name") or str(metadata.get("gc.step_id", "")).partition(".")[0]
+                else:
+                    formula = None
+                blocking = dep.get("dependency_type", dep.get("type", "blocks")) == "blocks"
+                if dep.get("issue_type") in ("bug", "feature") or formula == "mol-polecat-implement":
+                    if blocking:
+                        raise ValueError(f"{CODE_NOT_LANDED}: scope bead {ref['id']} depends on open code work {dep_id}")
+                    print(f"Scope bead {ref['id']} links to open code work {dep_id}. Review the scope bead.",
+                          file=sys.stderr)
+                elif blocking:
+                    print(f"Scope bead {ref['id']} has open dependency {dep_id}. Check whether it requires code.",
+                          file=sys.stderr)
+        require_landed_revision(spec["source"])
+
     def submit(self, rid, spec):
         self.permitted({"rig": self.config["rig"], "id": rid}, request=True)
         validate_spec(spec)
+        folder = self.request_dir(rid)
+        if not folder.exists():
+            self.check_intake(spec)
         spec = dict(spec)
         spec["input_sha256"] = {name: file_digest(name) for name in
                                 dict.fromkeys([*spec["inputs"], spec["argv"][0], spec["runtime"]["argv"][0]])}
-        folder = self.request_dir(rid)
         with lock(self.root / "state.lock"):
             if folder.exists():
                 if read(folder / "spec.json") != spec:
@@ -241,9 +285,12 @@ class Queue:
 
     def approve(self, rid, authorization):
         actor = self.actor(reviewers=True)
-        self.permitted(authorization)
         self.permitted({"rig": self.config["rig"], "id": rid}, request=True)
+        self.permitted(authorization)
         folder = self.request_dir(rid)
+        if read(folder / "request.json")["state"] != "pending_review":
+            raise ValueError("only pending_review requests may be approved")
+        self.check_intake(read(folder / "spec.json"), check_scope_holds=True)
         with lock(self.root / "state.lock"):
             record = read(folder / "request.json")
             if record["state"] != "pending_review":
@@ -409,17 +456,25 @@ class Queue:
     def retry(self, rid, authorization):
         actor = self.actor(reviewers=True)
         self.permitted(authorization)
+        active_path = self.root / "active.json"
+        if active_path.exists():
+            raise ValueError("active/uncertain run requires disposition first")
+        path = self.request_dir(rid) / "request.json"
+        record = read(path)
+        if record["state"] != "failed":
+            raise ValueError("only a failed request may be explicitly retried")
+        previous = read(self.root / "attempts" / record["last_attempt_id"] / "exit.json")
+        if previous["exit_code"] == 0:
+            raise ValueError("completed work cannot be retried")
+        # Remote and scope checks can take time. Revalidate the failed attempt
+        # after acquiring the locks, before publishing its retry approval.
+        self.check_intake(read(path.parent / "spec.json"))
         with lock(self.root / "serial.lock", blocking=False):
             with lock(self.root / "state.lock"):
-                if (self.root / "active.json").exists():
+                if active_path.exists():
                     raise ValueError("active/uncertain run requires disposition first")
-                path = self.request_dir(rid) / "request.json"
-                record = read(path)
-                if record["state"] != "failed":
-                    raise ValueError("only a failed request may be explicitly retried")
-                previous = read(self.root / "attempts" / record["last_attempt_id"] / "exit.json")
-                if previous["exit_code"] == 0:
-                    raise ValueError("completed work cannot be retried")
+                if read(path) != record:
+                    raise ValueError("request changed during retry intake; review it again")
                 approval = {"reviewer": actor, "at": now(), "authorization": authorization,
                             "spec_sha256": record["spec_sha256"], "retry_of": record["last_attempt_id"]}
                 self.gc("update", rid, "--set-metadata", "labtech_approval=" + json.dumps(approval))
@@ -454,6 +509,133 @@ def validate_spec(spec):
     for key in spec.get("env", {}):
         if key.startswith("GC_") or re.search(r"SECRET|TOKEN|PASSWORD|CREDENTIAL|API_KEY|ANON_KEY", key, re.I):
             raise ValueError("identity/secret values cannot be stored in spec.env; use a rig credential seam")
+
+
+def git_transport_env(git, source_env):
+    # Resolve includes in the source checkout, where gitdir and branch conditions apply.
+    env = source_env.copy()
+    env.pop("GIT_CONFIG", None)
+    config = subprocess.check_output([*git, "config", "--includes", "--null", "--list"],
+                                     env=env, stderr=subprocess.PIPE, timeout=SUBPROCESS_PROBE_TIMEOUT)
+    settings = []
+    for entry in os.fsdecode(config).split("\0"):
+        key, separator, value = entry.partition("\n")
+        if (key in ("core.askpass", "core.gitproxy", "core.sshcommand", "transfer.credentialsinurl",
+                    "transfer.fsckobjects", "transfer.unpacklimit")
+                or key.startswith(("credential.", "fetch.", "http.", "protocol.", "remote.", "safe.", "ssh.", "url."))):
+            settings.append((key, value if separator else "true"))
+
+    # Replay the settings in order, including multi-valued headers and helpers.
+    env.pop("GIT_CONFIG_PARAMETERS", None)
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_COUNT=str(len(settings)))
+    for index, (key, value) in enumerate(settings):
+        env[f"GIT_CONFIG_KEY_{index}"] = key
+        env[f"GIT_CONFIG_VALUE_{index}"] = value
+    return env
+
+
+def published_tags_for_revision(git, tags, revision, env):
+    preferred_tag = next((ref for ref, oids in tags.items() if revision in oids), None)
+    if tags and not preferred_tag:
+        # Local refs can prioritize a published tag even if the pin precedes its tip.
+        try:
+            objects = set(capture([*git, "for-each-ref", "--contains=" + revision,
+                                   "--format=%(objectname) %(*objectname)",
+                                   "refs/tags", "refs/heads", "refs/remotes"], env=env).split())
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            # Ranking is optional; the published tags are still checked below.
+            objects = set()
+        preferred_tag = next((ref for ref, oids in tags.items() if not oids.isdisjoint(objects)), None)
+    if preferred_tag:
+        yield preferred_tag
+    yield from (ref for ref in tags if ref != preferred_tag)
+
+
+def require_landed_revision(source):
+    revision = source["revision"]
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision):
+        raise ValueError(f"{CODE_NOT_LANDED}: pin the full Git commit ID")
+    path = source["path"]
+    git = ["git", "-C", path]
+    source_env = os.environ.copy()
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE"):
+        source_env.pop(key, None)
+    # capture() merges stderr into stdout, so Git tracing would corrupt parsed output.
+    for key in [key for key in source_env if key.startswith("GIT_TRACE")]:
+        source_env.pop(key)
+
+    def has_pinned_commit(repo, env):
+        try:
+            commit = capture([*repo, "rev-parse", "--verify", revision + "^{commit}"], env=env)
+        except subprocess.CalledProcessError:
+            return False
+        if commit != revision:
+            raise ValueError(f"{CODE_NOT_LANDED}: pin the full Git commit ID")
+        return True
+
+    try:
+        remotes = capture([*git, "remote"], env=source_env).splitlines()
+        if "origin" in remotes:
+            remote = "origin"
+        elif len(remotes) == 1:
+            remote = remotes[0]
+        else:
+            raise ValueError(f"{CODE_NOT_LANDED}: the source checkout needs origin or a single configured remote")
+
+        advertised = capture([*git, "ls-remote", "--symref", "--", remote, "HEAD", "refs/tags/*"],
+                             env=source_env).splitlines()
+        default_ref = next((line.removeprefix("ref: ").removesuffix("\tHEAD") for line in advertised
+                            if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD")), None)
+        tags = {}
+        for line in advertised:
+            oid, _, ref = line.partition("\t")
+            if ref.startswith("refs/tags/"):
+                tags.setdefault(ref.removesuffix("^{}"), set()).add(oid)
+        at_default_tip = default_ref and f"{revision}\tHEAD" in advertised
+        at_tag_tip = any(revision in oids for oids in tags.values())
+        if (at_default_tip or at_tag_tip) and has_pinned_commit(git, dict(source_env, GIT_NO_LAZY_FETCH="1")):
+            return
+
+        scratch_env = git_transport_env(git, source_env)
+        scratch_env["GIT_NO_LAZY_FETCH"] = "1"
+        object_format = capture([*git, "rev-parse", "--show-object-format"], env=source_env)
+        with tempfile.TemporaryDirectory(prefix="labtech-intake-") as directory:
+            capture(["git", "init", "--bare", "--quiet", "--object-format=" + object_format, directory],
+                    env=scratch_env)
+            scratch = ["git", "--git-dir=" + directory]
+            # Borrow existing objects without fetching into the requester's checkout.
+            if capture([*git, "rev-parse", "--is-shallow-repository"], env=source_env) == "false":
+                objects = capture([*git, "rev-parse", "--git-path", "objects"], env=source_env)
+                (Path(directory) / "objects/info/alternates").write_text(str(Path(path, objects).resolve()) + "\n")
+
+            def fetch_contains(ref, *fetch_options):
+                fetch = [*scratch, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--refmap=",
+                         "--no-prune", "--no-prune-tags", "--update-shallow"]
+                target = ["--", remote, f"{ref}:{ref}"]
+                try:
+                    try:
+                        capture([*fetch, *fetch_options, *target], cwd=path, env=scratch_env)
+                    except subprocess.CalledProcessError:
+                        if not fetch_options:
+                            return False
+                        # Git can save the rejected filter as the scratch remote's default.
+                        capture([*fetch, "--no-filter", *target], cwd=path, env=scratch_env)
+                except (OSError, subprocess.SubprocessError):
+                    return False
+                if not has_pinned_commit(scratch, scratch_env):
+                    return False
+                return capture([*scratch, "for-each-ref", "--contains=" + revision, "--format=%(refname)", ref],
+                               env=scratch_env) == ref
+
+            if default_ref and fetch_contains(default_ref):
+                return
+            for tag in published_tags_for_revision(git, tags, revision, source_env):
+                if fetch_contains(tag, "--filter=tree:0"):
+                    return
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError(f"{CODE_NOT_LANDED}: could not verify revision {revision} against the source remote") from None
+    raise ValueError(f"{CODE_NOT_LANDED}: could not confirm revision {revision} on the remote default branch or a published tag")
 
 
 def provenance(spec, folder):
