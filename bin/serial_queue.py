@@ -534,26 +534,20 @@ def git_transport_env(git, source_env):
     return env
 
 
-def published_tags_for_revision(git, remote, revision, env):
-    listing = capture([*git, "ls-remote", "--tags", "--", remote], env=env)
-    tags = {}
-    for line in listing.splitlines():
-        oid, _, ref = line.partition("\t")
-        if ref.startswith("refs/tags/"):
-            tags[oid] = ref.removesuffix("^{}")
-    preferred_tag = tags.get(revision)
+def published_tags_for_revision(git, tags, revision, env):
+    preferred_tag = next((ref for ref, oids in tags.items() if revision in oids), None)
     if tags and not preferred_tag:
         # Local refs can prioritize a published tag even if the pin precedes its tip.
         try:
-            objects = capture([*git, "for-each-ref", "--contains=" + revision,
-                               "--format=%(objectname) %(*objectname)",
-                               "refs/tags", "refs/heads", "refs/remotes"], env=env).split()
+            objects = set(capture([*git, "for-each-ref", "--contains=" + revision,
+                                   "--format=%(objectname) %(*objectname)",
+                                   "refs/tags", "refs/heads", "refs/remotes"], env=env).split())
         except subprocess.CalledProcessError:
-            objects = []
-        preferred_tag = next((tags[oid] for oid in objects if oid in tags), None)
+            objects = set()
+        preferred_tag = next((ref for ref, oids in tags.items() if not oids.isdisjoint(objects)), None)
     if preferred_tag:
         yield preferred_tag
-    yield from (ref for ref in dict.fromkeys(tags.values()) if ref != preferred_tag)
+    yield from (ref for ref in tags if ref != preferred_tag)
 
 
 def require_landed_revision(source):
@@ -566,6 +560,16 @@ def require_landed_revision(source):
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE"):
         source_env.pop(key, None)
+
+    def has_pinned_commit(repo, env):
+        try:
+            commit = capture([*repo, "rev-parse", "--verify", revision + "^{commit}"], env=env)
+        except subprocess.CalledProcessError:
+            return False
+        if commit != revision:
+            raise ValueError(f"{CODE_NOT_LANDED}: pin the full Git commit ID")
+        return True
+
     try:
         remotes = capture([*git, "remote"], env=source_env).splitlines()
         if "origin" in remotes:
@@ -575,9 +579,20 @@ def require_landed_revision(source):
         else:
             raise ValueError(f"{CODE_NOT_LANDED}: the source checkout needs origin or a single configured remote")
 
-        default = capture([*git, "ls-remote", "--symref", "--", remote, "HEAD"], env=source_env)
-        default_ref = next((line.removeprefix("ref: ").removesuffix("\tHEAD") for line in default.splitlines()
+        advertised = capture([*git, "ls-remote", "--symref", "--", remote, "HEAD", "refs/tags/*"],
+                             env=source_env).splitlines()
+        default_ref = next((line.removeprefix("ref: ").removesuffix("\tHEAD") for line in advertised
                             if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD")), None)
+        tags = {}
+        for line in advertised:
+            oid, _, ref = line.partition("\t")
+            if ref.startswith("refs/tags/"):
+                tags.setdefault(ref.removesuffix("^{}"), set()).add(oid)
+        at_default_tip = default_ref and f"{revision}\tHEAD" in advertised
+        at_tag_tip = any(revision in oids for oids in tags.values())
+        if (at_default_tip or at_tag_tip) and has_pinned_commit(git, dict(source_env, GIT_NO_LAZY_FETCH="1")):
+            return
+
         scratch_env = git_transport_env(git, source_env)
         scratch_env["GIT_NO_LAZY_FETCH"] = "1"
         object_format = capture([*git, "rev-parse", "--show-object-format"], env=source_env)
@@ -595,24 +610,23 @@ def require_landed_revision(source):
                          "--no-prune", "--no-prune-tags", "--update-shallow"]
                 target = ["--", remote, f"{ref}:{ref}"]
                 try:
-                    capture([*fetch, *fetch_options, *target], cwd=path, env=scratch_env)
-                except subprocess.CalledProcessError:
-                    if not fetch_options:
-                        raise
-                    # Some remotes advertise filtering but disallow this filter.
-                    capture([*fetch, *target], cwd=path, env=scratch_env)
-                try:
-                    commit = capture([*scratch, "rev-parse", "--verify", revision + "^{commit}"], env=scratch_env)
-                except subprocess.CalledProcessError:
+                    try:
+                        capture([*fetch, *fetch_options, *target], cwd=path, env=scratch_env)
+                    except subprocess.CalledProcessError:
+                        if not fetch_options:
+                            return False
+                        # Git can save the rejected filter as the scratch remote's default.
+                        capture([*fetch, "--no-filter", *target], cwd=path, env=scratch_env)
+                except (OSError, subprocess.SubprocessError):
                     return False
-                if commit != revision:
-                    raise ValueError(f"{CODE_NOT_LANDED}: pin the full Git commit ID")
+                if not has_pinned_commit(scratch, scratch_env):
+                    return False
                 return capture([*scratch, "for-each-ref", "--contains=" + revision, "--format=%(refname)", ref],
                                env=scratch_env) == ref
 
             if default_ref and fetch_contains(default_ref):
                 return
-            for tag in published_tags_for_revision(git, remote, revision, source_env):
+            for tag in published_tags_for_revision(git, tags, revision, source_env):
                 if fetch_contains(tag, "--filter=tree:0"):
                     return
     except (OSError, subprocess.SubprocessError):

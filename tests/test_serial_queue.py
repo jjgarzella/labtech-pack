@@ -102,6 +102,26 @@ sys.exit(int(sys.argv[2]))
         self.git('commit', '-q', '--allow-empty', '-m', message)
         return self.git('rev-parse', 'HEAD')
 
+    def advance_remote_default(self):
+        upstream = self.base / 'upstream'
+        self.git('clone', '-q', str(self.remote), str(upstream))
+        git = ['git', '-C', str(upstream), '-c', 'user.name=Test', '-c', 'user.email=test@example.com']
+        m.capture([*git, 'commit', '-q', '--allow-empty', '-m', 'advance trunk'])
+        m.capture([*git, 'push', '-q'])
+        return m.capture([*git, 'rev-parse', 'HEAD'])
+
+    def publish_descendant_tag(self):
+        revision = self.commit_source('release branch')
+        publisher = self.base / 'publisher'
+        self.git('clone', '-q', str(self.source), str(publisher))
+        git = ['git', '-C', str(publisher), '-c', 'user.name=Test', '-c', 'user.email=test@example.com']
+        m.capture([*git, 'commit', '-q', '--allow-empty', '-m', 'publish a descendant'])
+        tip = m.capture([*git, 'rev-parse', 'HEAD'])
+        m.capture([*git, 'tag', '-a', 'release', '-m', 'published release'])
+        m.capture([*git, 'push', '-q', str(self.remote), 'refs/tags/release'])
+        self.git('checkout', '-q', '--detach', revision)
+        return revision, tip
+
     def bead(self, rid, status='open', metadata=None, dependencies=None):
         data = m.read(self.store)
         data[rid] = {'id': rid, 'status': status, 'metadata': metadata or {}}
@@ -131,25 +151,20 @@ sys.exit(int(sys.argv[2]))
         self.fail('no completion: ' + '\n'.join(p.read_text() for p in logs))
 
     def test_intake_accepts_ancestor_of_remote_default_branch(self):
-        upstream = self.base / 'upstream'
-        self.git('clone', '-q', str(self.remote), str(upstream))
-        git = ['git', '-C', str(upstream), '-c', 'user.name=Test', '-c', 'user.email=test@example.com']
-        m.capture([*git, 'commit', '-q', '--allow-empty', '-m', 'advance trunk'])
-        tip = m.capture([*git, 'rev-parse', 'HEAD'])
-        m.capture([*git, 'push', '-q'])
-
+        tip = self.advance_remote_default()
         self.queue()
         self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
         with self.assertRaises(subprocess.CalledProcessError):
             self.git('cat-file', '-e', tip)
 
     def test_intake_fetches_only_the_default_branch_from_shallow_remote(self):
-        revision = self.commit_source('landed branch tip')
+        revision = self.commit_source('landed branch ancestor')
+        self.commit_source('landed branch tip')
         self.git('tag', 'unrelated', self.revision)
         self.git('push', '-q', 'origin', 'HEAD:refs/heads/trunk',
                  self.revision + ':refs/heads/other', 'refs/tags/unrelated')
         shallow = self.base / 'shallow.git'
-        self.git('clone', '-q', '--bare', '--depth=1', '--no-single-branch', self.remote.as_uri(), str(shallow))
+        self.git('clone', '-q', '--bare', '--depth=2', '--no-single-branch', self.remote.as_uri(), str(shallow))
         self.git('remote', 'set-url', 'origin', str(shallow))
         self.assertIn('refs/tags/unrelated', self.git('ls-remote', '--tags', 'origin'))
 
@@ -160,9 +175,25 @@ sys.exit(int(sys.argv[2]))
         fetches = [command for command in commands if 'fetch' in command]
         self.assertEqual([command[-1] for command in fetches], ['refs/heads/trunk:refs/heads/trunk'])
         self.assertIn('--no-tags', fetches[0])
-        self.assertFalse(any('--tags' in command for command in commands))
+
+    def test_intake_accepts_advertised_tips_from_shallow_source_without_fetching(self):
+        branch_tip = self.commit_source('landed trunk tip')
+        self.git('push', '-q', 'origin', 'HEAD:refs/heads/trunk')
+        tag_tip = self.commit_source('tagged commit off trunk')
+        self.git('tag', '-a', 'release', '-m', 'published release')
+        self.git('push', '-q', 'origin', 'refs/tags/release')
+
+        for ref, revision in (('trunk', branch_tip), ('release', tag_tip)):
+            with self.subTest(ref=ref):
+                source = self.base / ref
+                self.git('clone', '-q', '--depth=1', '--branch', ref, self.remote.as_uri(), str(source))
+                self.assertEqual(m.capture(['git', '-C', str(source), 'rev-parse', '--is-shallow-repository']), 'true')
+                with patch.object(m, 'capture', wraps=m.capture) as capture:
+                    m.require_landed_revision({'path': str(source), 'revision': revision})
+                self.assertFalse(any('fetch' in call.args[0] for call in capture.call_args_list))
 
     def test_intake_ignores_inherited_git_repository_paths(self):
+        self.advance_remote_default()
         elsewhere = self.base / 'elsewhere'
         elsewhere.mkdir()
         paths = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
@@ -173,6 +204,7 @@ sys.exit(int(sys.argv[2]))
         self.assertEqual(list(elsewhere.iterdir()), [])
 
     def test_intake_uses_checkout_ssh_command_and_named_remote(self):
+        tip = self.advance_remote_default()
         ssh = self.base / 'configured ssh'
         ssh.write_text(
             '#!/bin/sh\n'
@@ -195,7 +227,7 @@ sys.exit(int(sys.argv[2]))
         with patch.dict(os.environ, {'GIT_SSH': str(ssh)}):
             os.environ.pop('GIT_SSH_COMMAND', None)
             os.environ.pop('GIT_SSH_VARIANT', None)
-            self.assertIn(self.revision, self.git('ls-remote', 'origin', 'HEAD'))
+            self.assertIn(tip, self.git('ls-remote', 'origin', 'HEAD'))
             self.queue()
         self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
 
@@ -233,16 +265,8 @@ sys.exit(int(sys.argv[2]))
         self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
 
     def test_intake_accepts_published_tag_ancestor_without_local_tag_or_tip(self):
-        revision = self.commit_source('release branch')
-        publisher = self.base / 'publisher'
-        self.git('clone', '-q', str(self.source), str(publisher))
-        git = ['git', '-C', str(publisher), '-c', 'user.name=Test', '-c', 'user.email=test@example.com']
-        m.capture([*git, 'commit', '-q', '--allow-empty', '-m', 'publish a descendant'])
-        tip = m.capture([*git, 'rev-parse', 'HEAD'])
-        m.capture([*git, 'tag', '-a', 'release', '-m', 'published release'])
-        m.capture([*git, 'push', '-q', str(self.remote), 'refs/tags/release'])
+        revision, tip = self.publish_descendant_tag()
         self.git('config', '--file', str(self.remote / 'config'), 'uploadpack.allowFilter', 'true')
-        self.git('checkout', '-q', '--detach', revision)
         self.assertEqual(self.git('tag', '--list'), '')
         with self.assertRaises(subprocess.CalledProcessError):
             self.git('cat-file', '-e', tip)
@@ -259,6 +283,47 @@ sys.exit(int(sys.argv[2]))
         self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
         with self.assertRaises(subprocess.CalledProcessError):
             self.git('cat-file', '-e', tip)
+
+    def test_intake_continues_after_default_fetch_timeout_and_vanished_tag(self):
+        revision = self.commit_source('tagged ancestor')
+        self.commit_source('release tip')
+        self.git('tag', 'a-gone')
+        self.git('tag', 'z-release')
+        self.git('push', '-q', 'origin', 'refs/tags/a-gone', 'refs/tags/z-release')
+
+        default = 'refs/heads/trunk:refs/heads/trunk'
+        gone = 'refs/tags/a-gone:refs/tags/a-gone'
+        release = 'refs/tags/z-release:refs/tags/z-release'
+        targets = []
+        real_capture = m.capture
+
+        def capture(command, cwd=None, env=None):
+            if 'fetch' in command:
+                target = command[-1]
+                targets.append(target)
+                if target == default:
+                    raise subprocess.TimeoutExpired(command, m.SUBPROCESS_PROBE_TIMEOUT)
+                if target == gone:
+                    raise subprocess.CalledProcessError(128, command, output=b'could not find remote ref')
+            return real_capture(command, cwd=cwd, env=env)
+
+        with patch.object(m, 'capture', side_effect=capture):
+            m.require_landed_revision(dict(self.spec['source'], revision=revision))
+        self.assertEqual(targets, [default, gone, gone, release])
+
+    def test_intake_retries_rejected_tag_filter_with_no_filter(self):
+        revision, _ = self.publish_descendant_tag()
+        config = self.remote / 'config'
+        self.git('config', '--file', str(config), 'uploadpack.allowFilter', 'true')
+        self.git('config', '--file', str(config), 'uploadpackfilter.tree.allow', 'false')
+
+        with patch.object(m, 'capture', wraps=m.capture) as capture:
+            m.require_landed_revision(dict(self.spec['source'], revision=revision))
+
+        tag = 'refs/tags/release:refs/tags/release'
+        first, retry = [call.args[0] for call in capture.call_args_list if call.args[0][-1] == tag]
+        self.assertIn('--filter=tree:0', first)
+        self.assertIn('--no-filter', retry)
 
     def test_intake_rejects_annotated_tag_object_id_as_commit_pin(self):
         self.git('tag', '-a', 'release', '-m', 'reviewed release')
