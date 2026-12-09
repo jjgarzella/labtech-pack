@@ -279,9 +279,9 @@ class Queue:
     def approve(self, rid, authorization):
         actor = self.actor(reviewers=True)
         self.permitted({"rig": self.config["rig"], "id": rid}, request=True)
+        self.permitted(authorization)
         folder = self.request_dir(rid)
         self.check_intake(read(folder / "spec.json"))
-        self.permitted(authorization)
         with lock(self.root / "state.lock"):
             record = read(folder / "request.json")
             if record["state"] != "pending_review":
@@ -458,6 +458,7 @@ class Queue:
                 previous = read(self.root / "attempts" / record["last_attempt_id"] / "exit.json")
                 if previous["exit_code"] == 0:
                     raise ValueError("completed work cannot be retried")
+                self.check_intake(read(path.parent / "spec.json"))
                 approval = {"reviewer": actor, "at": now(), "authorization": authorization,
                             "spec_sha256": record["spec_sha256"], "retry_of": record["last_attempt_id"]}
                 self.gc("update", rid, "--set-metadata", "labtech_approval=" + json.dumps(approval))
@@ -547,6 +548,8 @@ def require_landed_revision(source):
                 (Path(directory) / "objects/info/alternates").write_text(str(Path(path, objects).resolve()) + "\n")
             capture([*scratch, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--refmap=",
                      "--no-prune", "--no-prune-tags", "--", remote, *refspecs], cwd=path, env=transport_env)
+            if capture([*scratch, "rev-parse", "--verify", revision + "^{commit}"]) != revision:
+                raise ValueError(f"{CODE_NOT_LANDED}: pin the full Git commit ID")
             containing_refs = subprocess.check_output(
                 [*scratch, "for-each-ref", "--contains=" + revision, "--format=%(refname)",
                  "refs/heads/default", "refs/tags"],

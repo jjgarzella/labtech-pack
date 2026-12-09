@@ -198,6 +198,17 @@ sys.exit(int(sys.argv[2]))
         self.queue(spec=candidate)
         self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
 
+    def test_intake_rejects_annotated_tag_object_id_as_commit_pin(self):
+        self.git('tag', '-a', 'release', '-m', 'reviewed release')
+        self.git('push', '-q', 'origin', 'refs/tags/release')
+        tag_id = self.git('rev-parse', 'refs/tags/release')
+        candidate = dict(self.spec, source=dict(self.spec['source'], revision=tag_id))
+        self.bead('request')
+
+        with self.assertRaisesRegex(ValueError, 'code not landed; return to requester.*full Git commit ID'):
+            self.q.submit('request', candidate)
+        self.assertFalse(self.q.request_dir('request').exists())
+
     def test_approval_rechecks_landing_for_pending_requests(self):
         revision = self.commit_source('temporary release')
         self.git('tag', 'release')
@@ -213,6 +224,16 @@ sys.exit(int(sys.argv[2]))
         folder = self.q.request_dir('request')
         self.assertFalse((folder / 'approval.json').exists())
         self.assertEqual(m.read(folder / 'request.json')['state'], 'pending_review')
+
+    def test_approval_checks_authorization_before_source_remote(self):
+        self.bead('request')
+        self.q.submit('request', self.spec)
+        self.bead('authorization', 'blocked')
+
+        with patch.object(m, 'require_landed_revision') as check_landing:
+            with self.assertRaisesRegex(ValueError, 'held/blocked bead: authorization'):
+                self.q.approve('request', {'rig': 'test', 'id': 'authorization'})
+        check_landing.assert_not_called()
 
     def test_intake_returns_open_code_dependencies_to_requester(self):
         self.bead('request')
@@ -288,6 +309,29 @@ sys.exit(int(sys.argv[2]))
         self.await_receipt(b['attempt_id'])
         self.assertEqual(m.read(b['record'])['previous_attempt_id'], a['attempt_id'])
         self.assertTrue((Path(a['record']).parent / 'exit.json').exists())
+
+    def test_retry_rechecks_landing_and_preserves_failed_request(self):
+        revision = self.commit_source('temporary release')
+        self.git('tag', 'release')
+        self.git('push', '-q', 'origin', 'refs/tags/release')
+        candidate = dict(self.spec, source=dict(self.spec['source'], revision=revision),
+                         argv=[sys.executable, str(self.script), '.01', '7'])
+        self.queue(spec=candidate)
+        attempt = self.q.run_next()
+        self.assertEqual(self.await_receipt(attempt['attempt_id'])['exit_code'], 7)
+        folder = self.q.request_dir('request')
+        request = m.read(folder / 'request.json')
+        approval = m.read(folder / 'approval.json')
+        self.git('push', '-q', 'origin', ':refs/tags/release')
+
+        with self.assertRaisesRegex(ValueError, 'code not landed; return to requester'):
+            self.q.retry('request', {'rig': 'test', 'id': 'authorization'})
+
+        self.assertEqual(request['state'], 'failed')
+        self.assertEqual(m.read(folder / 'request.json'), request)
+        self.assertEqual(m.read(folder / 'approval.json'), approval)
+        stored_approval = m.read(self.store)['request']['metadata']['labtech_approval']
+        self.assertEqual(json.loads(stored_approval), approval)
 
     def test_hold_and_authorization_digest(self):
         self.queue()
