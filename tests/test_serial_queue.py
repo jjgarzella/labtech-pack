@@ -143,6 +143,35 @@ sys.exit(int(sys.argv[2]))
         with self.assertRaises(subprocess.CalledProcessError):
             self.git('cat-file', '-e', tip)
 
+    def test_intake_fetches_only_the_default_branch_from_shallow_remote(self):
+        revision = self.commit_source('landed branch tip')
+        self.git('tag', 'unrelated', self.revision)
+        self.git('push', '-q', 'origin', 'HEAD:refs/heads/trunk',
+                 self.revision + ':refs/heads/other', 'refs/tags/unrelated')
+        shallow = self.base / 'shallow.git'
+        self.git('clone', '-q', '--bare', '--depth=1', '--no-single-branch', self.remote.as_uri(), str(shallow))
+        self.git('remote', 'set-url', 'origin', str(shallow))
+        self.assertIn('refs/tags/unrelated', self.git('ls-remote', '--tags', 'origin'))
+
+        with patch.object(m, 'capture', wraps=m.capture) as capture:
+            m.require_landed_revision(dict(self.spec['source'], revision=revision))
+
+        commands = [call.args[0] for call in capture.call_args_list]
+        fetches = [command for command in commands if 'fetch' in command]
+        self.assertEqual([command[-1] for command in fetches], ['refs/heads/trunk:refs/heads/trunk'])
+        self.assertIn('--no-tags', fetches[0])
+        self.assertFalse(any('--tags' in command for command in commands))
+
+    def test_intake_ignores_inherited_git_repository_paths(self):
+        elsewhere = self.base / 'elsewhere'
+        elsewhere.mkdir()
+        paths = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
+                 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_SHALLOW_FILE', 'GIT_GRAFT_FILE')
+        with patch.dict(os.environ, {key: str(elsewhere / key) for key in paths}):
+            m.require_landed_revision(self.spec['source'])
+
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
     def test_intake_uses_checkout_ssh_command_and_named_remote(self):
         ssh = self.base / 'configured ssh'
         ssh.write_text(
@@ -192,10 +221,15 @@ sys.exit(int(sys.argv[2]))
         revision = self.commit_source('release branch')
         self.commit_source('tagged release')
         self.git('tag', '-a', 'release', '-m', 'reviewed release')
-        self.git('push', '-q', 'origin', 'refs/tags/release')
+        self.git('tag', 'unrelated', self.revision)
+        self.git('push', '-q', 'origin', 'refs/tags/release', 'refs/tags/unrelated')
         self.git('checkout', '-q', '--detach', revision)
         candidate = dict(self.spec, source=dict(self.spec['source'], revision=revision))
-        self.queue(spec=candidate)
+        with patch.object(m, 'capture', wraps=m.capture) as capture:
+            self.queue(spec=candidate)
+
+        fetches = [call.args[0][-1] for call in capture.call_args_list if 'fetch' in call.args[0]]
+        self.assertEqual(fetches, ['refs/heads/trunk:refs/heads/trunk', 'refs/tags/release:refs/tags/release'] * 2)
         self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
 
     def test_intake_rejects_annotated_tag_object_id_as_commit_pin(self):
@@ -234,6 +268,13 @@ sys.exit(int(sys.argv[2]))
             with self.assertRaisesRegex(ValueError, 'held/blocked bead: authorization'):
                 self.q.approve('request', {'rig': 'test', 'id': 'authorization'})
         check_landing.assert_not_called()
+
+    def test_repeat_approval_checks_state_before_intake(self):
+        self.queue()
+        with patch.object(self.q, 'check_intake') as check_intake:
+            with self.assertRaisesRegex(ValueError, 'only pending_review requests may be approved'):
+                self.q.approve('request', {'rig': 'test', 'id': 'authorization'})
+        check_intake.assert_not_called()
 
     def test_intake_returns_open_code_dependencies_to_requester(self):
         self.bead('request')
@@ -332,6 +373,27 @@ sys.exit(int(sys.argv[2]))
         self.assertEqual(m.read(folder / 'approval.json'), approval)
         stored_approval = m.read(self.store)['request']['metadata']['labtech_approval']
         self.assertEqual(json.loads(stored_approval), approval)
+
+    def test_retry_checks_intake_without_locks_and_rechecks_failed_attempt(self):
+        failed = dict(self.spec, argv=[sys.executable, str(self.script), '.01', '7'])
+        self.queue(spec=failed)
+        attempt = self.q.run_next()
+        self.assertEqual(self.await_receipt(attempt['attempt_id'])['exit_code'], 7)
+        folder = self.q.request_dir('request')
+        approval = m.read(folder / 'approval.json')
+
+        def advance_failed_attempt(_spec):
+            with m.lock(self.root / 'serial.lock', blocking=False), m.lock(self.root / 'state.lock', blocking=False):
+                request = m.read(folder / 'request.json')
+                request['last_attempt_id'] = request['run_id'] + '.a2'
+                m.write(folder / 'request.json', request)
+
+        with patch.object(self.q, 'check_intake', side_effect=advance_failed_attempt):
+            with self.assertRaisesRegex(ValueError, 'request changed during retry intake'):
+                self.q.retry('request', {'rig': 'test', 'id': 'authorization'})
+
+        self.assertEqual(m.read(folder / 'request.json')['state'], 'failed')
+        self.assertEqual(m.read(folder / 'approval.json'), approval)
 
     def test_hold_and_authorization_digest(self):
         self.queue()
