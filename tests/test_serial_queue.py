@@ -232,6 +232,34 @@ sys.exit(int(sys.argv[2]))
         self.assertEqual(fetches, ['refs/heads/trunk:refs/heads/trunk', 'refs/tags/release:refs/tags/release'] * 2)
         self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
 
+    def test_intake_accepts_published_tag_ancestor_without_local_tag_or_tip(self):
+        revision = self.commit_source('release branch')
+        publisher = self.base / 'publisher'
+        self.git('clone', '-q', str(self.source), str(publisher))
+        git = ['git', '-C', str(publisher), '-c', 'user.name=Test', '-c', 'user.email=test@example.com']
+        m.capture([*git, 'commit', '-q', '--allow-empty', '-m', 'publish a descendant'])
+        tip = m.capture([*git, 'rev-parse', 'HEAD'])
+        m.capture([*git, 'tag', '-a', 'release', '-m', 'published release'])
+        m.capture([*git, 'push', '-q', str(self.remote), 'refs/tags/release'])
+        self.git('config', '--file', str(self.remote / 'config'), 'uploadpack.allowFilter', 'true')
+        self.git('checkout', '-q', '--detach', revision)
+        self.assertEqual(self.git('tag', '--list'), '')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git('cat-file', '-e', tip)
+
+        candidate = dict(self.spec, source=dict(self.spec['source'], revision=revision))
+        with patch.object(m, 'capture', wraps=m.capture) as capture:
+            self.queue(spec=candidate)
+
+        fetches = [call.args[0] for call in capture.call_args_list if 'fetch' in call.args[0]]
+        self.assertEqual([command[-1] for command in fetches],
+                         ['refs/heads/trunk:refs/heads/trunk', 'refs/tags/release:refs/tags/release'] * 2)
+        self.assertTrue(all('--no-tags' in command for command in fetches))
+        self.assertTrue(all('--filter=tree:0' in command for command in fetches[1::2]))
+        self.assertEqual(m.read(self.q.request_dir('request') / 'request.json')['state'], 'queued')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.git('cat-file', '-e', tip)
+
     def test_intake_rejects_annotated_tag_object_id_as_commit_pin(self):
         self.git('tag', '-a', 'release', '-m', 'reviewed release')
         self.git('push', '-q', 'origin', 'refs/tags/release')
@@ -268,6 +296,20 @@ sys.exit(int(sys.argv[2]))
             with self.assertRaisesRegex(ValueError, 'held/blocked bead: authorization'):
                 self.q.approve('request', {'rig': 'test', 'id': 'authorization'})
         check_landing.assert_not_called()
+
+    def test_approval_checks_scope_hold_before_source_remote(self):
+        self.bead('request')
+        self.q.submit('request', self.spec)
+        self.bead('scope', metadata={'dispatch_hold': 'true'})
+
+        with patch.object(m, 'require_landed_revision') as check_landing:
+            with self.assertRaisesRegex(ValueError, 'explicit hold on scope: dispatch_hold'):
+                self.q.approve('request', {'rig': 'test', 'id': 'authorization'})
+
+        check_landing.assert_not_called()
+        folder = self.q.request_dir('request')
+        self.assertEqual(m.read(folder / 'request.json')['state'], 'pending_review')
+        self.assertFalse((folder / 'approval.json').exists())
 
     def test_repeat_approval_checks_state_before_intake(self):
         self.queue()

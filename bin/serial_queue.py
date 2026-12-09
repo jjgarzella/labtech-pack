@@ -155,8 +155,7 @@ class Queue:
         data = json.loads(self.gc("show", ref["id"], "--json", rig=ref["rig"]))
         return data[0] if isinstance(data, list) else data
 
-    def permitted(self, ref, request=False):
-        bead = self.bead(ref)
+    def check_holds(self, ref, bead, request=False):
         meta = bead.get("metadata") or {}
         if bead["status"] in ("blocked", "deferred", "tombstone"):
             raise ValueError("held/blocked bead: " + ref["id"])
@@ -165,6 +164,10 @@ class Queue:
         for key in ("dispatch_hold", "pause_requested", "coordinator_review_required"):
             if meta.get(key) not in (None, "", False, "false", "0"):
                 raise ValueError("explicit hold on " + ref["id"] + ": " + key)
+
+    def permitted(self, ref, request=False):
+        bead = self.bead(ref)
+        self.check_holds(ref, bead, request=request)
         for dep in bead.get("dependencies", []):
             if dep.get("dependency_type", dep.get("type", "blocks")) == "blocks" and dep.get("status") != "closed":
                 raise ValueError("unresolved dependency on " + ref["id"])
@@ -218,15 +221,18 @@ class Queue:
             raise ValueError("actor must be " + ", ".join(allowed))
         return actor
 
-    def check_intake(self, spec):
-        require_landed_revision(spec["source"])
+    def check_intake(self, spec, check_scope_holds=False):
         for ref in spec["scope_beads"]:
             try:
                 bead = self.bead(ref)
-                dependencies = (bead.get("dependencies") or []) if isinstance(bead, dict) else None
-                if not isinstance(dependencies, list):
-                    raise ValueError("invalid dependency list")
             except (IndexError, OSError, ValueError, subprocess.SubprocessError):
+                bead = None
+            dependencies = None
+            if isinstance(bead, dict):
+                if check_scope_holds and "status" in bead:
+                    self.check_holds(ref, bead)
+                dependencies = bead.get("dependencies") or []
+            if not isinstance(dependencies, list):
                 print(f"Could not read scope dependencies on {ref['id']}. Review the scope bead.", file=sys.stderr)
                 continue
             for dep in dependencies:
@@ -250,6 +256,7 @@ class Queue:
                 elif blocking:
                     print(f"Scope bead {ref['id']} has open dependency {dep_id}. Check whether it requires code.",
                           file=sys.stderr)
+        require_landed_revision(spec["source"])
 
     def submit(self, rid, spec):
         self.permitted({"rig": self.config["rig"], "id": rid}, request=True)
@@ -283,7 +290,7 @@ class Queue:
         folder = self.request_dir(rid)
         if read(folder / "request.json")["state"] != "pending_review":
             raise ValueError("only pending_review requests may be approved")
-        self.check_intake(read(folder / "spec.json"))
+        self.check_intake(read(folder / "spec.json"), check_scope_holds=True)
         with lock(self.root / "state.lock"):
             record = read(folder / "request.json")
             if record["state"] != "pending_review":
@@ -527,25 +534,26 @@ def git_transport_env(git, source_env):
     return env
 
 
-def published_tag_for_revision(git, remote, revision, env):
+def published_tags_for_revision(git, remote, revision, env):
     listing = capture([*git, "ls-remote", "--tags", "--", remote], env=env)
     tags = {}
     for line in listing.splitlines():
         oid, _, ref = line.partition("\t")
         if ref.startswith("refs/tags/"):
             tags[oid] = ref.removesuffix("^{}")
-    tag = tags.get(revision)
-    if tag or not tags:
-        return tag
-
-    # A local ref can identify the advertised tag for a pin in its ancestry.
-    try:
-        objects = capture([*git, "for-each-ref", "--contains=" + revision,
-                           "--format=%(objectname) %(*objectname)",
-                           "refs/tags", "refs/heads", "refs/remotes"], env=env).split()
-    except subprocess.CalledProcessError:
-        return None
-    return next((tags[oid] for oid in objects if oid in tags), None)
+    preferred_tag = tags.get(revision)
+    if tags and not preferred_tag:
+        # Local refs can prioritize a published tag even if the pin precedes its tip.
+        try:
+            objects = capture([*git, "for-each-ref", "--contains=" + revision,
+                               "--format=%(objectname) %(*objectname)",
+                               "refs/tags", "refs/heads", "refs/remotes"], env=env).split()
+        except subprocess.CalledProcessError:
+            objects = []
+        preferred_tag = next((tags[oid] for oid in objects if oid in tags), None)
+    if preferred_tag:
+        yield preferred_tag
+    yield from (ref for ref in dict.fromkeys(tags.values()) if ref != preferred_tag)
 
 
 def require_landed_revision(source):
@@ -571,6 +579,7 @@ def require_landed_revision(source):
         default_ref = next((line.removeprefix("ref: ").removesuffix("\tHEAD") for line in default.splitlines()
                             if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD")), None)
         scratch_env = git_transport_env(git, source_env)
+        scratch_env["GIT_NO_LAZY_FETCH"] = "1"
         object_format = capture([*git, "rev-parse", "--show-object-format"], env=source_env)
         with tempfile.TemporaryDirectory(prefix="labtech-intake-") as directory:
             capture(["git", "init", "--bare", "--quiet", "--object-format=" + object_format, directory],
@@ -581,10 +590,17 @@ def require_landed_revision(source):
                 objects = capture([*git, "rev-parse", "--git-path", "objects"], env=source_env)
                 (Path(directory) / "objects/info/alternates").write_text(str(Path(path, objects).resolve()) + "\n")
 
-            def fetch_contains(ref):
-                capture([*scratch, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--refmap=",
-                         "--no-prune", "--no-prune-tags", "--update-shallow", "--", remote, f"{ref}:{ref}"],
-                        cwd=path, env=scratch_env)
+            def fetch_contains(ref, *fetch_options):
+                fetch = [*scratch, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--refmap=",
+                         "--no-prune", "--no-prune-tags", "--update-shallow"]
+                target = ["--", remote, f"{ref}:{ref}"]
+                try:
+                    capture([*fetch, *fetch_options, *target], cwd=path, env=scratch_env)
+                except subprocess.CalledProcessError:
+                    if not fetch_options:
+                        raise
+                    # Some remotes advertise filtering but disallow this filter.
+                    capture([*fetch, *target], cwd=path, env=scratch_env)
                 try:
                     commit = capture([*scratch, "rev-parse", "--verify", revision + "^{commit}"], env=scratch_env)
                 except subprocess.CalledProcessError:
@@ -596,9 +612,9 @@ def require_landed_revision(source):
 
             if default_ref and fetch_contains(default_ref):
                 return
-            tag = published_tag_for_revision(git, remote, revision, source_env)
-            if tag and fetch_contains(tag):
-                return
+            for tag in published_tags_for_revision(git, remote, revision, source_env):
+                if fetch_contains(tag, "--filter=tree:0"):
+                    return
     except (OSError, subprocess.SubprocessError):
         raise ValueError(f"{CODE_NOT_LANDED}: could not verify revision {revision} against the source remote") from None
     raise ValueError(f"{CODE_NOT_LANDED}: could not confirm revision {revision} on the remote default branch or a published tag")
