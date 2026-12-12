@@ -17,6 +17,7 @@ function fixture(t) {
   const fakeGC = join(city, 'gc');
   const calls = join(city, 'calls');
   const queue = join(city, 'queue.json');
+  const sessionState = join(city, 'session.json');
   writeFileSync(calls, '');
   writeFileSync(fakeGC, `#!/usr/bin/env node
 const assert = require('node:assert/strict');
@@ -30,31 +31,41 @@ const entries = JSON.parse(fs.readFileSync(queue, 'utf8'));
 fs.appendFileSync(process.env.LABTECH_TEST_CALLS, JSON.stringify(args.slice(2, -1)) + '\\n');
 if (group === 'nudge' && command === 'status') {
   console.log(JSON.stringify({ session_id: session, ...entries }));
+} else if (group === 'bd' && command === 'show') {
+  assert.deepEqual([message, delivery], ['--city', process.env.GC_CITY_PATH]);
+  const record = JSON.parse(fs.readFileSync(process.env.LABTECH_TEST_SESSION, 'utf8'));
+  console.log(JSON.stringify([{ id: session, issue_type: 'session', ...record }]));
+} else if (group === 'session' && command === 'wake') {
+  console.log(JSON.stringify({ session_id: session, state: 'wake_requested' }));
 } else {
-  assert.deepEqual([group, command, delivery], ['session', 'nudge', '--delivery=queue']);
+  assert.deepEqual([group, command, delivery], ['session', 'nudge', '--delivery=wait-idle']);
   entries.pending.push({ message });
   fs.writeFileSync(queue, JSON.stringify(entries));
-  console.log(JSON.stringify({ session_id: session, queued: true }));
+  console.log(JSON.stringify({ session_id: session, queued: true, outcome: 'queued' }));
 }
 `, { mode: 0o700 });
 
   function setQueue(pending = [], inFlight = []) {
     writeFileSync(queue, JSON.stringify({ pending, in_flight: inFlight }));
   }
+  function setSession(metadata, status = 'open') {
+    writeFileSync(sessionState, JSON.stringify({ metadata, status }));
+  }
   setQueue();
+  setSession({ state: 'awake' });
 
   function run(id, ...args) {
     const result = spawnSync(process.execPath, [reminder, ...args], {
       encoding: 'utf8',
       env: { ...process.env, GC_BIN: fakeGC, GC_CITY_PATH: city, GC_SESSION_ID: id,
-        LABTECH_TEST_CALLS: calls, LABTECH_TEST_QUEUE: queue },
+        LABTECH_TEST_CALLS: calls, LABTECH_TEST_QUEUE: queue, LABTECH_TEST_SESSION: sessionState },
     });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim();
   }
 
   return {
-    run, setQueue,
+    run, setQueue, setSession,
     calls: () => readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)),
     state: id => join(city, '.gc', 'labtech', 'armed', `${id}.expires`),
   };
@@ -71,13 +82,13 @@ test('idle is cheap, an armed session gets the reminder, and disarm stops it', t
   run(mayor, 'disarm');
   run('', 'tick');
   assert.deepEqual(calls().map(args => args.slice(0, 3)), [
-    ['nudge', 'status', crew], ['session', 'nudge', crew],
+    ['nudge', 'status', crew], ['bd', 'show', crew], ['session', 'nudge', crew],
   ]);
 
   run(crew, 'disarm');
   run('', 'tick');
   assert.equal(run(crew, 'status'), 'disarmed');
-  assert.equal(calls().length, 2);
+  assert.equal(calls().length, 3);
 });
 
 test('expired arm state skips GC and can be renewed', t => {
@@ -108,4 +119,39 @@ test('pending and in-flight Labtech reminders suppress repeat nudges', t => {
   setQueue();
   run('', 'tick');
   assert.equal(sends().length, 2);
+});
+
+test('naturally sleeping coordinators use wait-idle and an older pending notice still requests wake', t => {
+  const { run, calls, setSession } = fixture(t);
+  setSession({ state: 'asleep', sleep_reason: 'idle-timeout' });
+  run(crew, 'arm');
+  run('', 'tick');
+  run('', 'tick');
+  assert.deepEqual(calls().filter(args => args[0] === 'session').map(args => args[1]), ['nudge', 'wake']);
+
+  setSession({ state: 'asleep', sleep_reason: 'idle-timeout', wake_request: 'explicit' });
+  run('', 'tick');
+  assert.equal(calls().filter(args => args[0] === 'session').length, 2);
+});
+
+test('hold, quarantine, wait and closed states never request wake', t => {
+  const { run, calls, setSession } = fixture(t);
+  const future = new Date(Date.now() + 3600000).toISOString();
+  run(crew, 'arm');
+
+  for (const meta of [
+    { state: 'awake', held_until: future },
+    { state: 'suspended', sleep_intent: 'user-hold' },
+    { state: 'asleep', sleep_reason: 'idle-timeout', quarantined_until: future },
+    { state: 'awake', sleep_intent: 'wait-hold' },
+    { state: 'awake', wait_hold: 'true' },
+    { state: 'awake', session_circuit_state: 'open' },
+    { state: 'asleep', sleep_reason: 'runtime-missing' },
+  ]) {
+    setSession(meta);
+    run('', 'tick');
+  }
+  setSession({ state: 'awake' }, 'closed');
+  run('', 'tick');
+  assert.deepEqual(calls().filter(args => args[0] === 'session'), []);
 });

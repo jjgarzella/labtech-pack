@@ -26,12 +26,14 @@ and record attempts.
 ## Reminders
 
 The order runs every three hours by default and checks local arm state first.
-A session's arm expires after the chosen duration. GC delivers queued reminders
-at a safe boundary while the target is running. In GC 1.5.1, `wait-idle` can
-wake cold sessions and clear operator holds or cancel waits. Labtech uses
-`queue` delivery to preserve those lifecycle decisions. A cold session can
-receive its queued reminder when it next runs. An already queued notice can
-arrive after disarm or expiry, so check the arm state when it arrives.
+GC delivers a reminder at a safe idle boundary and requests a wake for a
+coordinator that went to sleep normally. If an earlier reminder is still queued,
+an eligible sleeping session gets a wake request for the existing notice.
+
+The helper checks the exact session for a hold, quarantine, or wait marker
+before calling GC. On GC 1.5.1 this check and the wake are separate operations,
+so a hold set in that interval can race with the wake. Disarm prevents future
+sends. On receipt, check the arm state in case GC queued the notice earlier.
 
 Set a different cadence with a city override.
 
@@ -73,6 +75,20 @@ node /path/to/labtech-pack/tests/city-smoke.mjs MAYOR_SESSION_ID CREW_SESSION_ID
 
 Run the smoke script from the disposable city root with the IDs from the
 listing. It creates a mock request and two linked attempts, suspends the
-fixture crew session, and checks that queued delivery preserves that hold.
+fixture crew session, and checks that the reminder preserves its hold.
 Use an isolated GC supervisor and Beads store for the fixture. The smoke can
 run with `GC_SESSION=fake` so no model session is needed.
+
+For the live and sleeping cases, use a disposable city with the tmux runtime
+and a unique socket in `[session]`. Set the mayor and coordinator templates'
+`start_command` to `node /path/to/labtech-pack/tests/fixture-console.mjs`.
+This console records actual GC input without a model. Set the coordinator's
+`sleep_after_idle` to `"15s"` and `wake_mode` to `"resume"`. Use an always-on
+mayor and an unattached crew session as above.
+
+```sh
+node /path/to/labtech-pack/tests/city-reminder-smoke.mjs MAYOR_SESSION_ID CREW_SESSION_ID
+```
+
+The script checks input to the live mayor, a native wake after idle sleep, and
+a wake that delivers an existing queue-only reminder once.

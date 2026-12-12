@@ -8,7 +8,7 @@ const [mayor, crew] = process.argv.slice(2);
 assert(mayor && crew && mayor !== crew, 'Pass the mayor and crew session IDs in a disposable city');
 const city = process.cwd();
 const binary = process.env.GC_BIN || 'gc';
-const output = { encoding: 'utf8', timeout: 60000 };
+const output = { encoding: 'utf8', timeout: 75000 };
 const gc = (...args) => execFileSync(binary, ['--city', city, ...args], output);
 const bd = (...args) => JSON.parse(gc('bd', '--city', city, ...args, '--json'));
 const execAsync = promisify(execFile);
@@ -94,13 +94,11 @@ assert.equal(arm('status'), 'armed');
 tick();
 tick();
 assert.equal(reminders(mayor).length, 0);
-const queued = reminders(crew);
-assert.equal(queued.length, 1);
+assert.equal(reminders(crew).length, 0);
 assert.equal(bd('show', crew)[0].metadata.held_until, hold);
 
 arm('disarm');
 assert.equal(arm('status'), 'disarmed');
-gc('nudge', 'drop', queued[0].id);
 assert(!tick().includes('Queued Labtech reminder'));
 assert.equal(reminders(crew).length, 0);
 arm('arm', '1');
@@ -111,4 +109,4 @@ assert.equal(reminders(crew).length, 0);
 arm('disarm');
 
 console.log(JSON.stringify({ version, mayor, crew, request, owner, attempts: attempts.map(item => item.id),
-  artifacts, reminder: queued[0].id, holdPreserved: true }, null, 2));
+  artifacts, holdPreserved: true }, null, 2));

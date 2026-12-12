@@ -12,7 +12,7 @@ function gc(group, command, ...args) {
     const result = execFileSync(process.env.GC_BIN || 'gc', ['--city', city, group, command, ...args, '--json'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 15000,
+      timeout: group === 'session' && command === 'nudge' ? 40000 : 15000,
     });
     return JSON.parse(result);
   } catch (error) {
@@ -30,6 +30,23 @@ function isArmed(file) {
   }
 }
 
+function eligibleState(session, id) {
+  if (session?.id !== id || session.issue_type !== 'session' || session.status === 'closed') return;
+
+  const meta = session.metadata ?? {};
+  const now = Date.now();
+  const protectedUntil = [meta.held_until, meta.quarantined_until]
+    .some(value => value && !(Date.parse(value) <= now));
+  const protectedReasons = ['user-hold', 'wait-hold', 'quarantine', 'context-churn', 'rate_limit'];
+  if (protectedUntil || protectedReasons.includes(meta.sleep_intent) || meta.wait_hold ||
+      meta.session_circuit_state === 'open' || protectedReasons.includes(meta.sleep_reason)) return;
+
+  if (meta.state === 'active' || meta.state === 'awake') return 'awake';
+  if (meta.state === 'asleep' && ['idle', 'idle-timeout', 'no-wake-reason'].includes(meta.sleep_reason)) {
+    return 'asleep';
+  }
+}
+
 function tick(directory) {
   if (!existsSync(directory)) return;
 
@@ -42,13 +59,29 @@ function tick(directory) {
     try {
       const queue = gc('nudge', 'status', id);
       if (queue.session_id !== id) throw new Error('GC resolved a different session');
-      if ([...queue.pending, ...queue.in_flight].some(item => item.message === message)) continue;
-      if (!isArmed(file)) continue;
+      const pending = [...queue.pending, ...queue.in_flight].some(item => item.message === message);
 
-      // A cold wait-idle nudge in GC 1.5.1 can clear holds and cancel waits.
-      const receipt = gc('session', 'nudge', id, message, '--delivery=queue');
-      if (!receipt.queued || receipt.session_id !== id) throw new Error('GC did not confirm the queued nudge');
-      console.log(`Queued Labtech reminder for ${id}`);
+      // In GC 1.5.1 both cold wait-idle delivery and explicit wake can clear
+      // holds and cancel waits. Read the exact session just before either call.
+      const [session] = gc('bd', 'show', id, '--city', city);
+      const state = eligibleState(session, id);
+      if (!state || !isArmed(file)) continue;
+
+      if (pending) {
+        // An older queue-only reminder may need a wake without another notice.
+        if (state === 'asleep' && !session.metadata.wake_request) {
+          const wake = gc('session', 'wake', id);
+          if (wake.session_id !== id || wake.state !== 'wake_requested') throw new Error('GC did not confirm the wake request');
+          console.log(`Requested wake for Labtech reminder already queued for ${id}`);
+        }
+        continue;
+      }
+
+      const receipt = gc('session', 'nudge', id, message, '--delivery=wait-idle');
+      if (receipt.session_id !== id || !['delivered', 'queued'].includes(receipt.outcome)) {
+        throw new Error('GC did not confirm the nudge');
+      }
+      console.log(`${receipt.queued ? 'Queued' : 'Delivered'} Labtech reminder for ${id}`);
     } catch (error) {
       console.error(`Labtech reminder for ${id}: ${error.message}`);
       process.exitCode = 1;
