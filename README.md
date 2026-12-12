@@ -82,7 +82,8 @@ run with `GC_SESSION=fake` so no model session is needed.
 For the live and sleeping cases, use a disposable city with the tmux runtime
 and a unique socket in `[session]`. Set the mayor and coordinator templates'
 `start_command` to `node /path/to/labtech-pack/tests/fixture-console.mjs`.
-This console records actual GC input without a model. Set the coordinator's
+Set `prompt_mode = "none"` and `process_names = ["node"]` on both templates.
+This console records the actual input GC delivers. Set the coordinator's
 `sleep_after_idle` to `"15s"` and `wake_mode` to `"resume"`. Use an always-on
 mayor and an unattached crew session as above.
 
