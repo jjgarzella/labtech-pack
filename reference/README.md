@@ -1,7 +1,7 @@
 # Historical runner/harvest references
 
 These v1 templates are retained as historical evidence, not a live queue adapter.
-Use [the serial queue](../docs/serial-queue.md) for current launches. The old
+The [v1 serial queue](v1/docs/serial-queue.md) describes the former workflow. The old
 PID-only liveness contract cannot prove host identity or successful completion;
 raw dispatch bypasses serial ownership and prelaunch records. Do not install
 these templates unchanged. The legacy tick agent, formula and order are archived

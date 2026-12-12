@@ -1,10 +1,3 @@
-# George is the persistent lab technician. Experiment catalogs, runner scripts,
-# lab books, and runtime artifacts remain owned by the importing rig.
 [pack]
 name = "labtech"
 schema = 2
-
-[[named_session]]
-template = "george"
-scope = "rig"
-mode = "always"

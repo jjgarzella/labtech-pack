@@ -1,100 +1,78 @@
-# Lab Tech — George
+# Labtech v2
 
-George is an **always-on, persistent lab technician** for each rig importing this
-pack. His name honors **George E. P. Box**; he is a software agent, not Box and
-not an impersonation. The default provider is **Codex**, model **gpt-6.1-sol**,
-with high reasoning effort. The pack declares one named session per rig and
-does not also warm an anonymous pool.
+Labtech gives a mayor and city crew a shared experiment coordination skill.
+Requests and execution attempts live in the city's Beads ledger. A single
+cooldown order reminds sessions that explicitly opt in. Coordinators choose
+what to run and use the submitter's runner.
 
-George keeps the lab book, monitors authorized experiments, compares harvests
-with their baseline, and discusses results and next steps with the overseer.
-He stays available between cycles. Startup is not permission to resume an old
-experiment or launch a new one; explicit assignments and holds remain in force.
+## Install in a Beads-enabled Gas City
 
-## Import and address George
+On a Gas City node with Node.js, run from the city root and substitute the
+reviewed v2 commit or release for `<v2-version>`.
 
-```toml
-[[rigs]]
-name = "<rig>"
-[rigs.imports.labtech]
-source = "packs/labtech"
-[rigs.formula_vars]
-labtech_home = "/abs/path/to/<rig>/labtech"
-labtech_pack = "/abs/path/to/<city>/packs/labtech"
-lab_book = "<existing-lab-book-bead>"
+```sh
+gc import add --name labtech https://github.com/jjgarzella/labtech-pack.git \
+  --version "<v2-version>"
+gc reload
+gc skill list
+gc order show labtech-reminder
 ```
 
-With the `labtech` binding, his configured session and mail address are
-`<rig>/labtech.george`. Use `gc session attach <rig>/labtech.george` to talk to
-him. Importing rigs may override provider/model settings through normal agent
-patches. The required paths and lab-book ID are rig-specific; the pack invents
-none of them.
+Use `sha:<commit>` for a commit pin. Run `gc start` in a fresh city when ready
+to start it. The city-level import exposes `labtech.labtech` to the mayor and
+crew. Follow the [skill](skills/labtech/SKILL.md) to admit requests, claim them
+and record attempts.
 
-## Serial experiment queue
+## Reminders
 
-Use the [serial queue workflow](docs/serial-queue.md): `labtech-queue` is George's
-formula for explicit authorized submissions. Durable request/run/attempt records
-and an inherited process lock enforce one experiment across conversation restarts.
+The order runs every three hours by default and checks local arm state first.
+A session's arm expires after the chosen duration. GC delivers queued reminders
+at a safe boundary while the target is running. In GC 1.5.1, `wait-idle` can
+wake cold sessions and clear operator holds or cancel waits. Labtech uses
+`queue` delivery to preserve those lifecycle decisions. A cold session can
+receive its queued reminder when it next runs. An already queued notice can
+arrive after disarm or expiry, so check the arm state when it arrives.
 
-Requesters own experiment code and its review. Complete, review, and land any
-required code before submitting, then pin the landed commit in the spec. Intake
-checks the source remote's default branch and published tags. George returns
-requests that still need code with a concrete note and serves other runnable
-requests.
+Set a different cadence with a city override.
 
-The 12-hour `labtech-reconcile` order runs an independent bounded observer. It
-checkpoints the serial ledger, follows configured coordinator ownership and
-linked request/workflow/review duties, detects stale unclaimed reconciliation
-work and uncertain run receipts, and sends rate-limited nudges with retained
-delivery outcomes. It reports missing responsibility links and never launches
-experiments or changes pauses. George's
-`labtech-reconcile` formula remains available for explicit observation work.
-Submission and completion nudges prompt queue service between ticks. Existing
-persistent conversation and other assignments continue; no extra worker or
-drain is needed.
+```toml
+[[orders.overrides]]
+name = "labtech-reminder"
+interval = "4h"
+```
 
-The legacy tick remains reference-only and must not be enabled as a replacement.
-New requests do not resume historical held goals or authorize FunSearch.
+## Adopt from v1
 
-## Responsibilities and durable state
+At cutover, replace the v1 rig import with the v2 city import and use the
+existing coordinator's city crew session. Direct fresh submissions to the
+city Beads ledger with `labtech-v2-request`. Preserve the old lab book, Beads
+records, filesystem ledger, and held experiments in place. Existing records
+are historical evidence. Admission to v2 comes from a fresh submission.
 
-- Preserve the current assignment, scientific parameters, source/runtime pins,
-  experiment ownership, and explicit pauses.
-- Recover active runs from their recorded IDs, machine/boot/process identity,
-  durable exit receipts, and result evidence.
-  An exited process does not establish success.
-- Keep narrative digests and recommendations in the lab book. Keep raw logs,
-  harvest snapshots, and large tables on disk.
-- Treat the first harvest as baseline. Measure new distinct keys using the
-  goal's own filter and uniqueness key; separate previous-cycle and baseline
-  deltas. A plateau informs a recommendation rather than authorizing new scope.
-- Respect configured experiment concurrency and evaluator isolation. Historical
-  machine-memory scheduling policies do not override the city's current policy.
-- Remain available for conversation and routed work without a busy polling loop.
+The prior agent, formulas, observer, and serial-queue documentation are in
+[the v1 archive](reference/v1/README.md). [HISTORY.md](HISTORY.md) records
+earlier deployments.
 
-## Pack and rig boundary
+## Checks
 
-The pack owns `agents/george/`, the named-session declaration, catalog rendering
-(`bin/resolve_command.py`), progress counting (`bin/progress_metric.py`), and
-reference runner contracts. The rig owns `experiments.toml`, `dispatch.sh`,
-`ping.sh`, `harvest.sh`, the experiment engine, and `runs/`, `harvest/`, and
-`state/` artifacts. Inspect those actual paths before running a migrated catalog.
-See [reference runners](reference/README.md) for the execution contract.
+```sh
+gc lint .
+node --test tests/reminder.test.mjs
+```
 
-## Migration from ephemeral ticks
+To exercise the native ledger and nudge queue, use a disposable running city
+with this pack imported and a mayor. Add a crew template with
+`scope = "city"` in `agents/coordinator/agent.toml`, then run:
 
-The old autonomous tick agent, formula and order are retained under `reference/`.
-They are not discovered as active agents/formulas/orders. Their contracts assume
-older bead interfaces and dispatch historical goals; porting them is outside this
-queue workflow. Never install them as the reconciliation path.
+```sh
+gc reload
+gc session new coordinator --alias labtech-smoke --no-attach
+gc session list --json
+node /path/to/labtech-pack/tests/city-smoke.mjs MAYOR_SESSION_ID CREW_SESSION_ID
+```
 
-Existing lab books, run IDs, experiment beads, files, and source history are
-preserved. No old goal is resumed by this migration. Historical observations
-and decisions remain in [HISTORY.md](HISTORY.md).
-
-## Conversation recovery
-
-George checkpoints the lab book and sends himself a handoff before a reset.
-Normal resume preserves the conversation. For a fresh context, use the supported
-`gc session reset <rig>/labtech.george` after saving state. Resetting the agent's
-conversation does not authorize terminating an experiment.
+Run the smoke script from the disposable city root with the IDs from the
+listing. It creates a mock request and two linked attempts, suspends the
+fixture crew session, and checks that queued delivery preserves that hold.
+Use an isolated GC supervisor and Beads store for the fixture. The smoke can
+run with `GC_SESSION=fake` so no model session is needed.
