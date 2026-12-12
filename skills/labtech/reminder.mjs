@@ -7,13 +7,17 @@ const message = 'Labtech v2 reminder: If reminders are still armed in this sessi
 const sessionIDPattern = /^[a-z0-9][a-z0-9_.-]*$/i;
 const city = process.env.GC_CITY_PATH || process.env.GC_CITY;
 
-function gc(...args) {
-  const result = execFileSync(process.env.GC_BIN || 'gc', ['--city', city, ...args, '--json'], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    timeout: 8000,
-  });
-  return JSON.parse(result);
+function gc(group, command, ...args) {
+  try {
+    const result = execFileSync(process.env.GC_BIN || 'gc', ['--city', city, group, command, ...args, '--json'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 15000,
+    });
+    return JSON.parse(result);
+  } catch (error) {
+    throw new Error(`gc ${group} ${command}: ${error.message}`, { cause: error });
+  }
 }
 
 function isArmed(file) {

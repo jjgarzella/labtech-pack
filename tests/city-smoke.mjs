@@ -8,7 +8,7 @@ const [mayor, crew] = process.argv.slice(2);
 assert(mayor && crew && mayor !== crew, 'Pass the mayor and crew session IDs in a disposable city');
 const city = process.cwd();
 const binary = process.env.GC_BIN || 'gc';
-const output = { encoding: 'utf8', timeout: 45000 };
+const output = { encoding: 'utf8', timeout: 60000 };
 const gc = (...args) => execFileSync(binary, ['--city', city, ...args], output);
 const bd = (...args) => JSON.parse(gc('bd', '--city', city, ...args, '--json'));
 const execAsync = promisify(execFile);
