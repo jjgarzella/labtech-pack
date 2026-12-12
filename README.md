@@ -35,6 +35,10 @@ before calling GC. On GC 1.5.1 this check and the wake are separate operations,
 so a hold set in that interval can race with the wake. Disarm prevents future
 sends. On receipt, check the arm state in case GC queued the notice earlier.
 
+GC 1.5.1 can record an explicit wake and keep the coordinator asleep while
+its `sleep_after_idle` policy suppresses starts. In that case the reminder
+stays queued for the session's next run.
+
 Set a different cadence with a city override.
 
 ```toml
@@ -89,7 +93,9 @@ mayor and an unattached crew session as above.
 
 ```sh
 node /path/to/labtech-pack/tests/city-reminder-smoke.mjs MAYOR_SESSION_ID CREW_SESSION_ID
+node /path/to/labtech-pack/tests/city-reminder-smoke.mjs MAYOR_SESSION_ID SECOND_CREW_SESSION_ID --pending
 ```
 
-The script checks input to the live mayor, a native wake after idle sleep, and
-a wake that delivers an existing queue-only reminder once.
+The script checks input to the live mayor and the native wake request after
+idle sleep. Use a fresh, unattached crew session for each invocation. The
+pending case seeds a queue-only reminder and verifies that the wake reuses it.
