@@ -1,0 +1,8 @@
+[order]
+description = "Remind sessions that opted in to Labtech coordination"
+scope = "city"
+trigger = "cooldown"
+interval = "3h"
+timeout = "60s"
+no_work_gate = true
+exec = 'exec python3 "$GC_PACK_DIR/skills/labtech/reminder.py" tick'
