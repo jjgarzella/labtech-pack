@@ -76,9 +76,9 @@ re-arm to extend it across runs, results and useful waits. Disarm when you
 finish working the queue.
 
 ```sh
-node reminder.mjs arm 24
-node reminder.mjs status
-node reminder.mjs disarm
+python3 reminder.py arm 24
+python3 reminder.py status
+python3 reminder.py disarm
 ```
 
 A reminder is a prompt to review the ledger and exercise your judgment. On

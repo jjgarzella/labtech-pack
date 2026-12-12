@@ -5,4 +5,4 @@ trigger = "cooldown"
 interval = "3h"
 timeout = "60s"
 no_work_gate = true
-exec = 'exec node "$GC_PACK_DIR/skills/labtech/reminder.mjs" tick'
+exec = 'exec python3 "$GC_PACK_DIR/skills/labtech/reminder.py" tick'

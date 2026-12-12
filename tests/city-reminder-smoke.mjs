@@ -16,7 +16,7 @@ const gc = (...args) => execFileSync(process.env.GC_BIN || 'gc', ['--city', city
 });
 const session = id => JSON.parse(gc('bd', '--city', city, 'show', id, '--json'))[0].metadata;
 const skills = JSON.parse(gc('skill', 'list', '--session', mayor, '--json')).entries;
-const helper = join(skills.find(entry => entry.name === 'labtech.labtech').path, '..', 'reminder.mjs');
+const helper = join(skills.find(entry => entry.name === 'labtech.labtech').path, '..', 'reminder.py');
 const tick = () => gc('order', 'run', 'labtech-reminder').trim();
 
 function records(id, action) {
@@ -25,7 +25,7 @@ function records(id, action) {
 }
 
 function arm(id, action, ...args) {
-  execFileSync(process.execPath, [helper, action, ...args], {
+  execFileSync('python3', [helper, action, ...args], {
     env: { ...process.env, GC_CITY_PATH: city, GC_SESSION_ID: id },
   });
 }

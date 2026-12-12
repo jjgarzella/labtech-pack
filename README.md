@@ -7,7 +7,7 @@ what to run and use the submitter's runner.
 
 ## Install in a Beads-enabled Gas City
 
-On a Gas City node with Node.js, run from the city root and substitute the
+On a Gas City node with Python 3.9 or later, run from the city root and substitute the
 reviewed v2 commit or release for `<v2-version>`.
 
 ```sh
@@ -60,6 +60,8 @@ The prior agent, formulas, observer, and serial-queue documentation are in
 earlier deployments.
 
 ## Checks
+
+The test fixtures also use Node.js.
 
 ```sh
 gc lint .

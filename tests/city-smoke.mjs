@@ -17,7 +17,7 @@ const skills = agent => JSON.parse(gc('skill', 'list', '--session', agent, '--js
 const mayorSkill = skills(mayor).find(entry => entry.name === 'labtech.labtech');
 assert(mayorSkill);
 assert.equal(skills(crew).find(entry => entry.name === 'labtech.labtech').path, mayorSkill.path);
-const helper = join(mayorSkill.path, '..', 'reminder.mjs');
+const helper = join(mayorSkill.path, '..', 'reminder.py');
 const version = gc('version').trim();
 
 const artifacts = mkdtempSync(join(city, '.gc', 'labtech-smoke-'));
@@ -73,7 +73,7 @@ assert(attempts.some(item => item.notes.includes('succeeded, exit 0. Outcome 42'
 bd('close', request, '--actor', owner, '--reason', 'Retry measured 42. See the two persistent attempts.');
 
 function arm(action, ...args) {
-  return execFileSync(process.execPath, [helper, action, ...args], {
+  return execFileSync('python3', [helper, action, ...args], {
     ...output, env: { ...process.env, GC_CITY_PATH: city, GC_SESSION_ID: crew },
   }).trim();
 }

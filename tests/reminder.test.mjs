@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-const reminder = fileURLToPath(new URL('../skills/labtech/reminder.mjs', import.meta.url));
+const reminder = fileURLToPath(new URL('../skills/labtech/reminder.py', import.meta.url));
 const mayor = 'fixture-mayor';
 const crew = 'fixture-crew';
 
@@ -55,7 +55,7 @@ if (group === 'nudge' && command === 'status') {
   setSession({ state: 'awake' });
 
   function run(id, ...args) {
-    const result = spawnSync(process.execPath, [reminder, ...args], {
+    const result = spawnSync('python3', [reminder, ...args], {
       encoding: 'utf8',
       env: { ...process.env, GC_BIN: fakeGC, GC_CITY_PATH: city, GC_SESSION_ID: id,
         LABTECH_TEST_CALLS: calls, LABTECH_TEST_QUEUE: queue, LABTECH_TEST_SESSION: sessionState },
@@ -141,6 +141,7 @@ test('hold, quarantine, wait and closed states never request wake', t => {
 
   for (const meta of [
     { state: 'awake', held_until: future },
+    { state: 'awake', held_until: future.slice(0, -1) + '123456Z' },
     { state: 'suspended', sleep_intent: 'user-hold' },
     { state: 'asleep', sleep_reason: 'idle-timeout', quarantined_until: future },
     { state: 'awake', sleep_intent: 'wait-hold' },
